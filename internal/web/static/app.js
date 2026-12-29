@@ -170,6 +170,8 @@ function handle(msg) {
       draw();
       break;
     case "result":
+      // A failed change leaves the device in its previous mode.
+      if (msg.error && config) $("calculator").value = config.calculator;
       setStatus(msg.error ? `${msg.cmd}: ${msg.error}` : "", !!msg.error);
       break;
   }
@@ -206,7 +208,7 @@ async function loadPresets() {
       b.type = "button";
       b.textContent = `${p.index + 1}. ${p.name}`;
       b.title = `${p.start} – ${p.stop}`;
-      b.onclick = () => send({ cmd: "sweep", start: p.start, stop: p.stop, amp_top: p.amp_top, amp_bottom: p.amp_bottom });
+      b.onclick = () => send({ cmd: "preset", preset: p });
       li.append(b);
       return li;
     }));

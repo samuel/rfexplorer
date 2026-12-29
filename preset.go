@@ -48,6 +48,14 @@ func (p *Preset) Validate() error {
 	return nil
 }
 
+// module returns the board the preset is for.
+func (p *Preset) module() Module {
+	if p.Mainboard {
+		return ModuleMain
+	}
+	return ModuleExpansion
+}
+
 // validateRange checks a frequency range. The device works in whole kHz.
 func validateRange(start, stop Frequency) error {
 	if start < 0 || stop > maxFreq || start.roundKHz() >= stop.roundKHz() {

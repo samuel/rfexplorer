@@ -179,3 +179,77 @@ func TestLocalOnly(t *testing.T) {
 		}
 	}
 }
+
+// Presets are applied as /api/presets returns them, and every client learns
+// about calculator changes.
+func TestApplyPresetAndCalculatorUpdates(t *testing.T) {
+	config := testConfig
+	port := rfxtest.NewDevice(func(cmd []byte) []byte {
+		switch {
+		case string(cmd) == "C0":
+			return []byte(testSetup + config)
+		case bytes.HasPrefix(cmd, []byte("C2-F:")):
+			config = "#C2-F:0027000,0009009,-020,-120,0112,1,000,0015000,2700000,0600000,00510,0000,000\r\n"
+			return []byte(config)
+		}
+		return handler(cmd)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dev, err := rfx.New(ctx, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close() //nolint:errcheck // test cleanup
+	srv := httptest.NewServer(New(dev, nil))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/api/presets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close() //nolint:errcheck // test
+	var presets []json.RawMessage
+	if err := json.NewDecoder(res.Body).Decode(&presets); err != nil || len(presets) != 1 {
+		t.Fatalf("presets %s, %v", presets, err)
+	}
+
+	var conns [2]*websocket.Conn
+	for i := range conns {
+		conns[i], _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conns[i].CloseNow() //nolint:errcheck // test cleanup
+	}
+	// wait reads messages until one is accepted.
+	wait := func(conn *websocket.Conn, accept func(map[string]any) bool) map[string]any {
+		t.Helper()
+		for {
+			var m map[string]any
+			if err := wsjson.Read(ctx, conn, &m); err != nil {
+				t.Fatal(err)
+			}
+			if accept(m) {
+				return m
+			}
+		}
+	}
+	for _, conn := range conns {
+		wait(conn, func(m map[string]any) bool { return m["type"] == "config" })
+	}
+	command := func(cmd map[string]any) {
+		t.Helper()
+		if err := wsjson.Write(ctx, conns[0], cmd); err != nil {
+			t.Fatal(err)
+		}
+		if m := wait(conns[0], func(m map[string]any) bool { return m["type"] == "result" }); m["error"] != nil {
+			t.Fatalf("%v: %v", cmd["cmd"], m["error"])
+		}
+	}
+	command(map[string]any{"cmd": "preset", "preset": presets[0]})
+	command(map[string]any{"cmd": "calculator", "mode": "MaxHold"})
+	wait(conns[1], func(m map[string]any) bool {
+		return m["type"] == "config" && m["start"] == float64(27e6) && m["calculator"] == "MaxHold"
+	})
+}

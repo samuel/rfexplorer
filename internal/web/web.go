@@ -135,7 +135,7 @@ type (
 
 // command is a request from a client.
 type command struct {
-	Cmd string `json:"cmd"` // "sweep", "calculator", "hold" or "resume"
+	Cmd string `json:"cmd"` // "sweep", "calculator", "preset", "hold" or "resume"
 	// For "sweep".
 	Start     rfx.Frequency `json:"start"`
 	Stop      rfx.Frequency `json:"stop"`
@@ -143,6 +143,8 @@ type command struct {
 	AmpBottom *int          `json:"amp_bottom"`
 	// For "calculator".
 	Mode rfx.CalculatorMode `json:"mode"`
+	// For "preset", in the form /api/presets returns.
+	Preset rfx.Preset `json:"preset"`
 }
 
 func newInfoMsg(info rfx.DeviceInfo) infoMsg {
@@ -230,7 +232,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	sub := s.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig, Buffer: clientBuffer})
+	sub := s.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig | rfx.KindCalculator, Buffer: clientBuffer})
 	defer sub.Close()
 
 	// Results of commands are sent by the writer so writes never overlap.
@@ -275,6 +277,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				v = newConfigMsg(*msg, s.dev.Boards(), false)
 			case *rfx.SnifferConfig:
 				v = newConfigMsg(s.dev.Config(), s.dev.Boards(), true)
+			case *rfx.CalculatorChange:
+				v = s.configMsg()
 			default:
 				continue
 			}
@@ -327,6 +331,9 @@ func (s *Server) run(ctx context.Context, cmd command) error {
 		return err
 	case "calculator":
 		return s.dev.SetCalculator(ctx, cmd.Mode)
+	case "preset":
+		_, err := s.dev.ApplyPreset(ctx, cmd.Preset)
+		return err
 	case "hold":
 		return s.dev.Hold(ctx)
 	case "resume":

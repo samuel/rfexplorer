@@ -463,23 +463,32 @@ type SweepRequest struct {
 // kept a range that is not close to the request. In WiFi and sniffer mode the
 // device ignores the command, which is an ErrWrongMode.
 func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, error) {
-	// #<Size>C2-F:<Start_Freq>,<End_Freq>,<Amp_Top>,<Amp_Bottom>[,<RBW_KHZ>]
-	// <Start_Freq>, <End_Freq> = 7 ascii digits, decimal kHz
-	// <Amp_Top>, <Amp_Bottom> = 4 ascii digits, decimal
-	// <RBW_KHZ> = 5 ascii digits, decimal
-	if err := validateRange(req.Start, req.Stop); err != nil {
+	if err := req.validate(); err != nil {
 		return SweepConfig{}, err
 	}
-	if err := validateAmplitude(req.AmpTop, req.AmpBottom); err != nil {
-		return SweepConfig{}, err
-	}
-	req.Start, req.Stop = req.Start.roundKHz(), req.Stop.roundKHz()
-	startKHz, stopKHz := int(req.Start/KHz), int(req.Stop/KHz)
-
 	if err := d.lock(ctx, d.reqMu); err != nil {
 		return SweepConfig{}, err
 	}
 	defer d.reqMu.unlock()
+	return d.setSweepLocked(ctx, req)
+}
+
+func (r SweepRequest) validate() error {
+	if err := validateRange(r.Start, r.Stop); err != nil {
+		return err
+	}
+	return validateAmplitude(r.AmpTop, r.AmpBottom)
+}
+
+// setSweepLocked is SetSweep for a valid request. reqMu must be held.
+func (d *Device) setSweepLocked(ctx context.Context, req SweepRequest) (SweepConfig, error) {
+	// #<Size>C2-F:<Start_Freq>,<End_Freq>,<Amp_Top>,<Amp_Bottom>[,<RBW_KHZ>]
+	// <Start_Freq>, <End_Freq> = 7 ascii digits, decimal kHz
+	// <Amp_Top>, <Amp_Bottom> = 4 ascii digits, decimal
+	// <RBW_KHZ> = 5 ascii digits, decimal
+	req.Start, req.Stop = req.Start.roundKHz(), req.Stop.roundKHz()
+	startKHz, stopKHz := int(req.Start/KHz), int(req.Stop/KHz)
+
 	if err := d.modeError(true); err != nil {
 		return SweepConfig{}, err
 	}
@@ -816,6 +825,11 @@ func (d *Device) SetCalculator(ctx context.Context, mode CalculatorMode) error {
 		return err
 	}
 	defer d.reqMu.unlock()
+	return d.setCalculatorLocked(ctx, mode)
+}
+
+// setCalculatorLocked is SetCalculator for a valid mode. reqMu must be held.
+func (d *Device) setCalculatorLocked(ctx context.Context, mode CalculatorMode) error {
 	// The reference client also sends this command in sniffer mode.
 	if err := d.modeError(true); errors.Is(err, errWifiMode) {
 		return err
@@ -869,6 +883,39 @@ func (d *Device) awaitLatePresets(ctx context.Context) error {
 	return nil
 }
 
+// ApplyPreset selects p's board and sets its frequency range, amplitude range
+// and calculator mode, without storing it. The device has no command for the
+// iterations and marker. If a step fails, the earlier ones stay in effect.
+func (d *Device) ApplyPreset(ctx context.Context, p Preset) (SweepConfig, error) {
+	req := SweepRequest{Start: p.Start, Stop: p.Stop, AmpTop: p.AmpTop, AmpBottom: p.AmpBottom}
+	if err := req.validate(); err != nil {
+		return SweepConfig{}, err
+	}
+	if !p.Calculator.valid() {
+		return SweepConfig{}, fmt.Errorf("rfx: preset calculator mode %d is invalid", int(p.Calculator))
+	}
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(true); err != nil {
+		return SweepConfig{}, err
+	}
+	if m := p.module(); d.Config().Module() != m {
+		if cfg, err := d.selectModuleLocked(ctx, m); err != nil {
+			return cfg, fmt.Errorf("selecting the preset's board: %w", err)
+		}
+	}
+	cfg, err := d.setSweepLocked(ctx, req)
+	if err != nil {
+		return cfg, err
+	}
+	if err := d.setCalculatorLocked(ctx, p.Calculator); err != nil {
+		return cfg, err
+	}
+	return d.Config(), nil
+}
+
 // WritePreset stores a preset on the device and waits for it to be
 // acknowledged. It first checks the preset with CheckPreset.
 func (d *Device) WritePreset(ctx context.Context, p Preset) error {
@@ -889,12 +936,8 @@ func (d *Device) CheckPreset(p Preset) error {
 	if err := d.checkPresetIndex(p.Index); err != nil {
 		return err
 	}
-	m := ModuleExpansion
-	if p.Mainboard {
-		m = ModuleMain
-	}
 	d.mu.RLock()
-	b := d.boards[m]
+	b := d.boards[p.module()]
 	d.mu.RUnlock()
 	if b.Reported && !b.Covers(p.Start, p.Stop) {
 		return &RangeError{Start: p.Start, Stop: p.Stop, Boards: []Board{b}}

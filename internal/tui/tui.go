@@ -70,13 +70,56 @@ func channelsOf(bs *bandplan.BandSet) []namedChannel {
 	return chs
 }
 
+// overlay is what is shown on top of the spectrum.
+type overlay int
+
+const (
+	overlayNone overlay = iota
+	overlayWiFi         // WiFi 2.4 GHz channel power
+	overlayFPV          // names of the FPV channels at the peak
+)
+
+// setting is a choice that takes a device command to apply. want is shown at
+// once; have is what the device last accepted.
+type setting[T comparable] struct {
+	want, have T
+}
+
+// change sets the wanted value and returns a function to call with the
+// command's outcome. A failure goes back to the last accepted value, unless
+// the setting has been changed again since.
+func (s *setting[T]) change(v T) func(err error) {
+	s.want = v
+	return func(err error) {
+		if err == nil {
+			s.have = v
+		} else if s.want == v {
+			s.want = s.have
+		}
+	}
+}
+
+// command is a device command run by the command worker.
+type command struct {
+	name string
+	run  func(ctx context.Context) error
+	done func(err error) // if set, called on the event loop with the outcome
+}
+
+type result struct {
+	command
+	err error
+}
+
 type tui struct {
 	dev    *rfx.Device
 	screen tcell.Screen
 	logger *slog.Logger
 
-	// results carries the outcome of commands run off the event loop.
-	results chan error
+	// cmds holds commands for the worker, which runs them in order and
+	// reports on results.
+	cmds    chan command
+	results chan result
 
 	config     rfx.SweepConfig
 	sniffing   bool
@@ -86,10 +129,9 @@ type tui struct {
 	maxHold    trace.MaxHold
 	status     string
 	statusErr  bool
-	lcdEnabled bool
-	dumping    bool
-	wifi       bool
-	vtx        bool
+	lcdEnabled setting[bool]
+	dumping    setting[bool]
+	overlay    setting[overlay]
 
 	wifiChannels []namedChannel
 	vtxChannels  []namedChannel
@@ -128,18 +170,71 @@ func Run(ctx context.Context, dev *rfx.Device, opts Options) (err error) {
 		dev:          dev,
 		screen:       screen,
 		logger:       logger,
-		results:      make(chan error, 8),
+		cmds:         make(chan command, 8),
+		results:      make(chan result),
 		config:       dev.Config(),
 		sniffing:     sniffing,
 		boards:       dev.Boards(),
-		lcdEnabled:   true,
+		lcdEnabled:   setting[bool]{want: true, have: true},
 		wifiChannels: channelsOf(bandplan.Builtin(bandplan.NameWiFi24)),
 		vtxChannels:  channelsOf(bandplan.Builtin(bandplan.NameFPV58)),
 	}
 	return t.loop(ctx)
 }
 
+// restoreTimeout bounds restoring the device's display on exit.
+const restoreTimeout = 5 * time.Second
+
 func (t *tui) loop(ctx context.Context) error {
+	workCtx, stop := context.WithCancel(context.Background())
+	go t.work(workCtx)
+	err := t.handleEvents(ctx)
+	stop()
+	for r := range t.results {
+		t.finish(r)
+	}
+	if err != nil {
+		return err
+	}
+	return t.restore()
+}
+
+// work runs commands one at a time until ctx is done.
+func (t *tui) work(ctx context.Context) {
+	defer close(t.results)
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case c := <-t.cmds:
+			cmdCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+			err := c.run(cmdCtx)
+			cancel()
+			t.results <- result{c, err}
+		}
+	}
+}
+
+// restore turns the device's LCD back on and the screen dump off if they
+// were changed.
+func (t *tui) restore() error {
+	ctx, cancel := context.WithTimeout(context.Background(), restoreTimeout)
+	defer cancel()
+	var dumpErr, lcdErr error
+	if t.dumping.want || t.dumping.have {
+		dumpErr = t.dev.SetScreenDump(ctx, false)
+	}
+	if !t.lcdEnabled.want || !t.lcdEnabled.have {
+		lcdErr = t.dev.SetLCD(ctx, true)
+	}
+	if err := errors.Join(dumpErr, lcdErr); err != nil {
+		return fmt.Errorf("restoring the device's display: %w", err)
+	}
+	return nil
+}
+
+// handleEvents runs the display until ctx is done, the user quits or the
+// connection fails.
+func (t *tui) handleEvents(ctx context.Context) error {
 	sub := t.dev.Subscribe(rfx.SubscribeOptions{})
 	defer sub.Close()
 	events := t.screen.EventQ()
@@ -165,12 +260,8 @@ func (t *tui) loop(ctx context.Context) error {
 					return nil
 				}
 			}
-		case err := <-t.results:
-			if err != nil {
-				t.status, t.statusErr = err.Error(), true
-			} else {
-				t.status, t.statusErr = "", false
-			}
+		case r := <-t.results:
+			t.finish(r)
 		}
 		t.draw()
 	}
@@ -191,6 +282,9 @@ func (t *tui) handleMessage(msg rfx.Message) {
 		t.sniffing = false
 		t.sweep = msg
 		t.maxHold.Add(msg)
+	case *rfx.CalculatorChange:
+		t.logger.Info("calculator", "mode", msg.Mode.String())
+		t.config.Calculator = msg.Mode
 	case *rfx.ScreenImage:
 		t.lcd = msg
 	case *rfx.Unhandled:
@@ -200,20 +294,40 @@ func (t *tui) handleMessage(msg rfx.Message) {
 	}
 }
 
-// command runs f off the event loop and reports its outcome on the status
-// line.
-func (t *tui) command(name string, f func(ctx context.Context) error) {
-	t.status, t.statusErr = name+"...", false
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		defer cancel()
-		err := f(ctx)
-		if err != nil {
-			t.logger.Error(name, "error", err)
-			err = fmt.Errorf("%s: %w", name, err)
-		}
-		t.results <- err
-	}()
+// command queues run for the worker and shows its name on the status line.
+// done, if set, is called on the event loop with the outcome.
+func (t *tui) command(name string, run func(ctx context.Context) error, done func(err error)) {
+	c := command{name: name, run: run, done: done}
+	select {
+	case t.cmds <- c:
+		t.status, t.statusErr = name+"...", false
+	default:
+		t.finish(result{c, errors.New("device busy, try again")})
+	}
+}
+
+// finish handles the outcome of a command.
+func (t *tui) finish(r result) {
+	if r.err != nil {
+		t.logger.Error(r.name, "error", r.err)
+		t.status, t.statusErr = fmt.Sprintf("%s: %s", r.name, r.err), true
+	} else if t.status == r.name+"..." {
+		t.status = ""
+	}
+	if r.done != nil {
+		r.done(r.err)
+	}
+}
+
+// toggleOverlay shows o and sets its frequency range, or hides it if it is
+// already shown.
+func (t *tui) toggleOverlay(o overlay, name string, start, stop rfx.Frequency) {
+	if t.overlay.want == o {
+		// Queued like the others so that outcomes are handled in order.
+		t.command("hide channels", func(context.Context) error { return nil }, t.overlay.change(overlayNone))
+		return
+	}
+	t.command(name, t.setRange(start, stop), t.overlay.change(o))
 }
 
 func (t *tui) setRange(start, stop rfx.Frequency) func(ctx context.Context) error {
@@ -239,34 +353,24 @@ func (t *tui) handleKey(ev *tcell.EventKey) bool {
 		t.command("continue", func(ctx context.Context) error {
 			_, err := t.dev.Resume(ctx)
 			return err
-		})
+		}, nil)
 	case "h":
-		t.command("hold", t.dev.Hold)
+		t.command("hold", t.dev.Hold, nil)
 	case "l":
-		t.lcdEnabled = !t.lcdEnabled
-		on := t.lcdEnabled
-		t.command("set LCD", func(ctx context.Context) error { return t.dev.SetLCD(ctx, on) })
+		on := !t.lcdEnabled.want
+		t.command("set LCD", func(ctx context.Context) error { return t.dev.SetLCD(ctx, on) }, t.lcdEnabled.change(on))
 	case "m":
-		t.command("set max hold", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorMaxHold) })
+		t.command("set max hold", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorMaxHold) }, nil)
 	case "r":
-		t.command("set realtime", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorNormal) })
+		t.command("set realtime", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorNormal) }, nil)
 	case "s":
-		t.dumping = !t.dumping
-		on := t.dumping
+		on := !t.dumping.want
 		t.lcd = nil
-		t.command("set screen dump", func(ctx context.Context) error { return t.dev.SetScreenDump(ctx, on) })
+		t.command("set screen dump", func(ctx context.Context) error { return t.dev.SetScreenDump(ctx, on) }, t.dumping.change(on))
 	case "v":
-		t.vtx = !t.vtx
-		if t.vtx {
-			t.wifi = false
-			t.command("select FPV range", t.setRange(5350*rfx.MHz, 5950*rfx.MHz))
-		}
+		t.toggleOverlay(overlayFPV, "select FPV range", 5350*rfx.MHz, 5950*rfx.MHz)
 	case "w":
-		t.wifi = !t.wifi
-		if t.wifi {
-			t.vtx = false
-			t.command("select WiFi range", t.setRange(2401*rfx.MHz, 2495*rfx.MHz))
-		}
+		t.toggleOverlay(overlayWiFi, "select WiFi range", 2401*rfx.MHz, 2495*rfx.MHz)
 	}
 	return false
 }
@@ -283,7 +387,7 @@ func (t *tui) draw() {
 	t.screen.Clear()
 	defer t.screen.Show()
 
-	if t.dumping {
+	if t.dumping.want {
 		if t.lcd != nil {
 			t.drawLCD()
 		} else {
@@ -336,7 +440,7 @@ func (t *tui) draw() {
 	}
 
 	s := t.sweep
-	if t.wifi {
+	if t.overlay.want == overlayWiFi {
 		t.drawChannels(s, left, plotW, bottom, ampToY)
 	} else {
 		t.drawTrace(s, left, plotW, bottom, ampToY)
@@ -424,7 +528,7 @@ func (t *tui) drawTrace(s *rfx.Sweep, left, plotW, bottom int, ampToY func(float
 	x := left + columnOf(peakIdx, len(s.Samples), plotW)
 	t.drawMarker(x, ampToY(peakAmp), fmt.Sprintf("%.3f", peakFreq.MHz()), fmt.Sprintf("%.1f", peakAmp))
 
-	if t.vtx {
+	if t.overlay.want == overlayFPV {
 		var names []string
 		for _, c := range t.vtxChannels {
 			if c.Contains(bandplan.Frequency(peakFreq)) {
@@ -467,11 +571,24 @@ func (t *tui) drawChannels(s *rfx.Sweep, left, plotW, bottom int, ampToY func(fl
 	}
 }
 
-// drawMarker draws a 'V' above (x, y) with two label lines above it.
+// drawMarker draws a 'V' above (x, y) with two label lines above it, or beside
+// it if there is no room between the peak and the top of the plot.
 func (t *tui) drawMarker(x, y int, line1, line2 string) {
-	t.set(x, y-1, 'V')
-	t.put(x-2, y-3, line1)
-	t.put(x-2, y-2, line2)
+	const top = 1 // below the status line
+	width, _ := t.screen.Size()
+	labelW := max(len(line1), len(line2))
+	markerY := max(y-1, top)
+	labelX, labelY := x-2, markerY-2
+	if labelY < top {
+		labelX, labelY = x+2, markerY
+		if labelX+labelW > width {
+			labelX = x - 1 - labelW
+		}
+	}
+	labelX = max(min(labelX, width-labelW), leftWidth)
+	t.set(x, markerY, 'V')
+	t.put(labelX, labelY, line1)
+	t.put(labelX, labelY+1, line2)
 }
 
 // drawLCD draws the device screen using half-block characters, two pixel

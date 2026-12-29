@@ -92,6 +92,48 @@ func layoutEditorField(gtx layout.Context, th *material.Theme, ed *widget.Editor
 	)
 }
 
+// freqField is a frequency input that follows the device's configuration
+// except while the user is typing in it.
+type freqField struct {
+	widget.Editor
+	shown   string // text last set from the configuration or submitted
+	focused bool
+}
+
+func newFreqField() *freqField {
+	return &freqField{SingleLine: true, Submit: true}
+}
+
+// show sets the field to f unless it holds unsubmitted input.
+func (ff *freqField) show(f rfx.Frequency) {
+	if ff.focused && ff.Text() != ff.shown {
+		return
+	}
+	ff.shown = formatMHz(f)
+	if ff.Text() != ff.shown {
+		ff.SetText(ff.shown)
+	}
+}
+
+// submitted returns the frequency entered since the last call, if any.
+func (ff *freqField) submitted(gtx layout.Context) (f rfx.Frequency, ok bool, err error) {
+	ff.focused = gtx.Focused(&ff.Editor)
+	for {
+		e, more := ff.Update(gtx)
+		if !more {
+			return f, ok, err
+		}
+		if e, isSubmit := e.(widget.SubmitEvent); isSubmit {
+			f, err = parseMHz(e.Text)
+			ok = err == nil
+			if ok {
+				// The device's answer replaces the text.
+				ff.shown = e.Text
+			}
+		}
+	}
+}
+
 // command is a device command run by the command worker.
 type command struct {
 	name string
@@ -120,14 +162,18 @@ type UI struct {
 
 	config               rfx.SweepConfig
 	sniffing             bool
-	centerFrequencyInput *widget.Editor
-	frequencySpanInput   *widget.Editor
+	centerFrequencyInput *freqField
+	frequencySpanInput   *freqField
 	presets              []rfx.Preset
 	presetsLoaded        bool
 	maxPresets           int
 	presetList           *widget.List
 	presetClicks         []gesture.Click
 	lcdSwitch            *widget.Bool
+	lcdOn                bool // what the device last accepted
+	maxHoldSwitch        *widget.Bool
+	heatMapSwitch        *widget.Bool
+	resetBtn             widget.Clickable
 	boardEnum            *widget.Enum // value is the selected Module's name
 	presetEditor         *presetEditor
 	addPresetBtn         widget.Clickable
@@ -162,10 +208,13 @@ func NewUI(dev *rfx.Device, logger *slog.Logger) *UI {
 		maxPresets: maxPresets,
 		// The LCD state can't be read from the device; it starts on.
 		lcdSwitch:            &widget.Bool{Value: true},
+		lcdOn:                true,
+		maxHoldSwitch:        &widget.Bool{Value: true},
+		heatMapSwitch:        &widget.Bool{Value: true},
 		boardEnum:            &widget.Enum{},
 		presetEditor:         newPresetEditor(maxPresets),
-		centerFrequencyInput: &widget.Editor{SingleLine: true, Submit: true},
-		frequencySpanInput:   &widget.Editor{SingleLine: true, Submit: true},
+		centerFrequencyInput: newFreqField(),
+		frequencySpanInput:   newFreqField(),
 		presetList:           &widget.List{Axis: layout.Vertical},
 		uiConfig:             &UIConfig{},
 		leftBg:               color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0xff},
@@ -296,8 +345,8 @@ func (ui *UI) setConfig(cfg rfx.SweepConfig) {
 	ui.Spectrum.SetAmplitude(cfg.AmpBottom, cfg.AmpTop)
 	ui.ChannelOverview.SetAmplitude(cfg.AmpBottom, cfg.AmpTop)
 	ui.Waterfall.SetAmplitude(cfg.AmpBottom, cfg.AmpTop)
-	ui.centerFrequencyInput.SetText(formatMHz(cfg.Center()))
-	ui.frequencySpanInput.SetText(formatMHz(cfg.Span()))
+	ui.centerFrequencyInput.show(cfg.Center())
+	ui.frequencySpanInput.show(cfg.Span())
 }
 
 // saveUIConfig queues the UI config to be written.
@@ -376,6 +425,18 @@ func (ui *UI) setSweep(start, stop rfx.Frequency) {
 	}, nil)
 }
 
+// setLCD turns the device's LCD on or off. If that fails, the switch goes back
+// to what the device last accepted, unless it was changed again since.
+func (ui *UI) setLCD(on bool) {
+	ui.do("set LCD", func(ctx context.Context) error { return ui.dev.SetLCD(ctx, on) }, func(err error) {
+		if err == nil {
+			ui.lcdOn = on
+		} else if ui.lcdSwitch.Value == on {
+			ui.lcdSwitch.Value = ui.lcdOn
+		}
+	})
+}
+
 // Run handles window events and renders the application until the window
 // is closed or ctx is done.
 func (ui *UI) Run(ctx context.Context, w *app.Window) error {
@@ -411,8 +472,11 @@ func (ui *UI) Run(ctx context.Context, w *app.Window) error {
 			ui.drainUpdates()
 			gtx := app.NewContext(&ops, e)
 			ui.Layout(gtx)
+			if ui.handleEditor() {
+				// Show the result even if no sweeps cause another frame.
+				gtx.Execute(op.InvalidateCmd{})
+			}
 			e.Frame(gtx.Ops)
-			ui.handleEditor()
 		case app.DestroyEvent:
 			return e.Err
 		}
@@ -431,9 +495,12 @@ func (ui *UI) drainUpdates() {
 	}
 }
 
-// handleEditor acts on the preset editor's buttons after a frame.
-func (ui *UI) handleEditor() {
+// handleEditor acts on the preset editor's buttons that were clicked during
+// layout, and reports whether there were any.
+func (ui *UI) handleEditor() bool {
 	pe := ui.presetEditor
+	handled := pe.PendingCancel || pe.PendingApply || pe.PendingSave || pe.PendingDelete
+	opened := pe.Opened
 	if pe.PendingCancel {
 		pe.PendingCancel = false
 		pe.Active = false
@@ -441,24 +508,20 @@ func (ui *UI) handleEditor() {
 	if pe.PendingApply {
 		pe.PendingApply = false
 		p := pe.Preset()
-		module := rfx.ModuleExpansion
-		if p.Mainboard {
-			module = rfx.ModuleMain
-		}
+		bandSetName, isNew := pe.SelectedBandSetName(), pe.IsNew
 		ui.do("apply preset", func(ctx context.Context) error {
-			if _, err := ui.dev.SelectModule(ctx, module); err != nil {
-				return err
+			_, err := ui.dev.ApplyPreset(ctx, p)
+			return err
+		}, func(err error) {
+			if err != nil {
+				return
 			}
-			if _, err := ui.dev.SetSweep(ctx, rfx.SweepRequest{Start: p.Start, Stop: p.Stop, AmpTop: p.AmpTop, AmpBottom: p.AmpBottom}); err != nil {
-				return err
+			ui.setOverlay(bandSetName)
+			if !isNew {
+				ui.uiConfig.SetBandSetFor(p.Index, bandSetName)
+				ui.saveUIConfig()
 			}
-			return ui.dev.SetCalculator(ctx, p.Calculator)
-		}, nil)
-		ui.setOverlay(pe.SelectedBandSetName())
-		if !pe.IsNew {
-			ui.uiConfig.SetBandSetFor(p.Index, pe.SelectedBandSetName())
-			ui.saveUIConfig()
-		}
+		})
 	}
 	if pe.PendingSave {
 		pe.PendingSave = false
@@ -473,7 +536,7 @@ func (ui *UI) handleEditor() {
 			ui.uiConfig.SetBandSetFor(p.Index, bandSetName)
 			ui.saveUIConfig()
 			ui.setOverlay(bandSetName)
-			ui.refreshPresets(func() { pe.Active = false })
+			ui.refreshPresets(func() { pe.CloseIf(opened) })
 		})
 	}
 	if pe.PendingDelete {
@@ -487,9 +550,10 @@ func (ui *UI) handleEditor() {
 			}
 			ui.uiConfig.SetBandSetFor(index, "")
 			ui.saveUIConfig()
-			ui.refreshPresets(func() { pe.Active = false })
+			ui.refreshPresets(func() { pe.CloseIf(opened) })
 		})
 	}
+	return handled
 }
 
 func (ui *UI) Layout(gtx layout.Context) layout.Dimensions {
@@ -520,39 +584,30 @@ func (ui *UI) Layout(gtx layout.Context) layout.Dimensions {
 
 // handleControls acts on the sidebar inputs.
 func (ui *UI) handleControls(gtx layout.Context) {
-	for {
-		e, ok := ui.centerFrequencyInput.Update(gtx)
-		if !ok {
-			break
-		}
-		if e, ok := e.(widget.SubmitEvent); ok {
-			center, err := parseMHz(e.Text)
-			if err != nil {
-				ui.setStatus(err)
-				continue
-			}
-			span := ui.config.Span()
-			ui.setSweep(center-span/2, center+span/2)
-		}
+	if center, ok, err := ui.centerFrequencyInput.submitted(gtx); err != nil {
+		ui.setStatus(err)
+	} else if ok {
+		span := ui.config.Span()
+		ui.setSweep(center-span/2, center+span/2)
 	}
-	for {
-		e, ok := ui.frequencySpanInput.Update(gtx)
-		if !ok {
-			break
-		}
-		if e, ok := e.(widget.SubmitEvent); ok {
-			span, err := parseMHz(e.Text)
-			if err != nil {
-				ui.setStatus(err)
-				continue
-			}
-			center := ui.config.Center()
-			ui.setSweep(center-span/2, center+span/2)
-		}
+	if span, ok, err := ui.frequencySpanInput.submitted(gtx); err != nil {
+		ui.setStatus(err)
+	} else if ok {
+		center := ui.config.Center()
+		ui.setSweep(center-span/2, center+span/2)
+	}
+	if ui.maxHoldSwitch.Update(gtx) {
+		ui.Spectrum.SetMaxHold(ui.maxHoldSwitch.Value)
+	}
+	if ui.heatMapSwitch.Update(gtx) {
+		ui.Spectrum.SetHeatMap(ui.heatMapSwitch.Value)
+	}
+	if ui.resetBtn.Clicked(gtx) {
+		ui.Spectrum.Reset()
+		ui.ChannelOverview.Reset()
 	}
 	if ui.lcdSwitch.Update(gtx) {
-		on := ui.lcdSwitch.Value
-		ui.do("set LCD", func(ctx context.Context) error { return ui.dev.SetLCD(ctx, on) }, nil)
+		ui.setLCD(ui.lcdSwitch.Value)
 	}
 	if ui.boardEnum.Update(gtx) {
 		module := rfx.ModuleMain
@@ -661,15 +716,21 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(material.Body2(th, "Center Frequency (MHz)").Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layoutEditorField(gtx, th, ui.centerFrequencyInput)
+			return layoutEditorField(gtx, th, &ui.centerFrequencyInput.Editor)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 		layout.Rigid(material.Body2(th, "Frequency Span (MHz)").Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layoutEditorField(gtx, th, ui.frequencySpanInput)
+			return layoutEditorField(gtx, th, &ui.frequencySpanInput.Editor)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 		layout.Rigid(switchRow(ui.lcdSwitch, "LCD On")),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(switchRow(ui.maxHoldSwitch, "Max Hold")),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(switchRow(ui.heatMapSwitch, "Heat Map")),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(material.Button(th, &ui.resetBtn, "Reset Traces").Layout),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return ui.layoutBoards(gtx, th)

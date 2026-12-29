@@ -76,6 +76,11 @@ func (cw *ChannelOverviewWidget) SetAmplitude(bottom, top int) {
 	cw.maxHold.Reset()
 }
 
+// Reset restarts the per-channel max hold.
+func (cw *ChannelOverviewWidget) Reset() {
+	cw.maxHold.Reset()
+}
+
 func (cw *ChannelOverviewWidget) Update(s *rfx.Sweep) {
 	cw.sweep.Time, cw.sweep.Start, cw.sweep.Step = s.Time, s.Start, s.Step
 	cw.sweep.Samples = append(cw.sweep.Samples[:0], s.Samples...)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 
 	"gioui.org/f32"
 	"gioui.org/io/event"
@@ -17,7 +18,18 @@ import (
 	"samuelks.com/rfx/trace"
 )
 
-const heatMapHeight = 256
+const (
+	heatMapHeight = 256
+	// heatMapHalfLife is the number of sweeps after which a level counts half
+	// as much, so signals that appear later still show up.
+	heatMapHalfLife = 500
+	// heatMapMaxWeight is when the counts are scaled down, well within the
+	// precision of a float32.
+	heatMapMaxWeight = 1 << 20
+)
+
+// heatMapGrowth is how much more each sweep counts than the one before it.
+var heatMapGrowth = float32(math.Exp2(1.0 / heatMapHalfLife))
 
 // bandBaseColors is the color palette used to distinguish bands in an overlay.
 // Each entry is an RGB triple; alpha is applied separately for fills vs labels.
@@ -52,8 +64,8 @@ type SpectrumWidget struct {
 	maxHold        trace.MaxHold
 	maxHoldEnabled bool
 	heatMapEnabled bool
-	heatMap        []int
-	heatMapMax     int
+	heatMap        []float32 // how often each level was seen, weighted by age
+	heatMapWeight  float32   // weight of the next sweep
 	heatMapImg     *image.RGBA
 	heatMapOp      paint.ImageOp
 	heatMapDirty   bool
@@ -68,16 +80,32 @@ func NewSpectrumWidget() *SpectrumWidget {
 		maxHoldEnabled: true,
 		heatMapEnabled: true,
 		hoverX:         -1,
+		heatMapWeight:  1,
 		gradient:       trace.DefaultGradient(),
 	}
 	return sw
 }
 
-func (sw *SpectrumWidget) reset() {
+// Reset restarts the max hold and the heat map.
+func (sw *SpectrumWidget) Reset() {
 	sw.maxHold.Reset()
+	sw.resetHeatMap()
+}
+
+func (sw *SpectrumWidget) resetHeatMap() {
 	clear(sw.heatMap)
-	sw.heatMapMax = 0
+	sw.heatMapWeight = 1
 	sw.heatMapDirty = true
+}
+
+// SetMaxHold shows or hides the max hold trace.
+func (sw *SpectrumWidget) SetMaxHold(enabled bool) {
+	sw.maxHoldEnabled = enabled
+}
+
+// SetHeatMap shows or hides the heat map. Sweeps are counted either way.
+func (sw *SpectrumWidget) SetHeatMap(enabled bool) {
+	sw.heatMapEnabled = enabled
 }
 
 // SetAmplitude updates the displayed amplitude range, resetting accumulated
@@ -88,7 +116,7 @@ func (sw *SpectrumWidget) SetAmplitude(bottom, top int) {
 	}
 	sw.min = float64(bottom)
 	sw.max = float64(top)
-	sw.reset()
+	sw.Reset()
 }
 
 func (sw *SpectrumWidget) Update(s *rfx.Sweep) {
@@ -97,22 +125,29 @@ func (sw *SpectrumWidget) Update(s *rfx.Sweep) {
 		// A new frequency axis invalidates the heat map. MaxHold restarts
 		// on its own.
 		if len(sw.heatMap) != n*heatMapHeight {
-			sw.heatMap = make([]int, n*heatMapHeight)
+			sw.heatMap = make([]float32, n*heatMapHeight)
 		}
-		clear(sw.heatMap)
-		sw.heatMapMax = 0
+		sw.resetHeatMap()
 	}
 	sw.sweep.Time, sw.sweep.Start, sw.sweep.Step = s.Time, s.Start, s.Step
 	sw.sweep.Samples = append(sw.sweep.Samples[:0], s.Samples...)
 	sw.maxHold.Add(s)
-	if !sw.heatMapEnabled || sw.max == sw.min {
+	if sw.max == sw.min {
 		return
 	}
 	for i, v := range s.Samples {
 		a := min(max((float64(v)-sw.min)/(sw.max-sw.min), 0), 1)
 		o := int(a*(heatMapHeight-1))*n + i
-		sw.heatMap[o]++
-		sw.heatMapMax = max(sw.heatMapMax, sw.heatMap[o])
+		sw.heatMap[o] += sw.heatMapWeight
+	}
+	// Raising the weight of new sweeps decays the old ones without touching
+	// every count.
+	sw.heatMapWeight *= heatMapGrowth
+	if sw.heatMapWeight > heatMapMaxWeight {
+		for i := range sw.heatMap {
+			sw.heatMap[i] /= sw.heatMapWeight
+		}
+		sw.heatMapWeight = 1
 	}
 	sw.heatMapDirty = true
 }
@@ -123,12 +158,16 @@ func (sw *SpectrumWidget) renderHeatMap(n int) {
 	if sw.heatMapImg == nil || sw.heatMapImg.Bounds().Dx() != n {
 		sw.heatMapImg = image.NewRGBA(image.Rect(0, 0, n, heatMapHeight))
 	}
+	var highest float32
+	for _, v := range sw.heatMap {
+		highest = max(highest, v)
+	}
 	for y := range heatMapHeight {
 		row := sw.heatMapImg.Pix[y*sw.heatMapImg.Stride:]
 		for x := range n {
 			var v float64
-			if sw.heatMapMax > 0 {
-				v = float64(sw.heatMap[((heatMapHeight-1)-y)*n+x]) / float64(sw.heatMapMax)
+			if highest > 0 {
+				v = float64(sw.heatMap[((heatMapHeight-1)-y)*n+x] / highest)
 			}
 			c := sw.gradient.At(v)
 			row[x*4], row[x*4+1], row[x*4+2], row[x*4+3] = c.R, c.G, c.B, c.A
@@ -334,11 +373,15 @@ func (sw *SpectrumWidget) Layout(gtx layout.Context, th *material.Theme) layout.
 	}
 	strokeTrace(sw.sweep.Samples, 4, color.NRGBA{R: 0x80, G: 0x80, B: 0xff, A: 0xff})
 
-	// Peak marker at the highest max-hold level.
-	if peakIdx, peakVal := maxTrace.Peak(); peakIdx >= 0 && maxTrace.Step > 0 {
-		peakX := sampleX(peakIdx, len(maxTrace.Samples), w)
+	// Peak marker at the highest level shown.
+	peakTrace := &sw.sweep
+	if sw.maxHoldEnabled && len(maxTrace.Samples) > 0 {
+		peakTrace = &maxTrace
+	}
+	if peakIdx, peakVal := peakTrace.Peak(); peakIdx >= 0 && peakTrace.Step > 0 {
+		peakX := sampleX(peakIdx, len(peakTrace.Samples), w)
 		peakY := levelY(float64(peakVal), sw.min, sw.max, h)
-		label := fmt.Sprintf("%.3f MHz\n%.1f dBm", maxTrace.FrequencyAt(peakIdx).MHz(), peakVal)
+		label := fmt.Sprintf("%.3f MHz\n%.1f dBm", peakTrace.FrequencyAt(peakIdx).MHz(), peakVal)
 		drawMarker(gtx, th, peakX, peakY, w, label, color.NRGBA{R: 0xff, G: 0xe0, B: 0x00, A: 0xff})
 	}
 

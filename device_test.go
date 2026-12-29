@@ -1118,3 +1118,39 @@ func TestPresetValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyPreset(t *testing.T) {
+	dev, port := newTestDevice(t, nil)
+	ctx := testContext(t)
+	n := len(port.Commands())
+	p := Preset{Name: "FPV", Start: 5650 * MHz, Stop: 5950 * MHz, AmpTop: -10, AmpBottom: -100, Calculator: CalculatorMaxHold, Iterations: 4, Mainboard: true}
+	cfg, err := dev.ApplyPreset(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Start != p.Start || cfg.Module() != ModuleMain || cfg.Calculator != CalculatorMaxHold {
+		t.Errorf("got %+v", cfg)
+	}
+	if cmds := commandStrings(port)[n:]; !reflect.DeepEqual(cmds, []string{"CM\x00", "C2-F:5650000,5950000,-010,-100", "C+\x04"}) {
+		t.Errorf("sent %q", cmds)
+	}
+
+	n = len(port.Commands())
+	for name, edit := range map[string]func(*Preset){
+		"range":      func(p *Preset) { p.Stop = p.Start },
+		"amplitude":  func(p *Preset) { p.AmpBottom = p.AmpTop },
+		"calculator": func(p *Preset) { p.Calculator = 7 },
+	} {
+		bad := p
+		edit(&bad)
+		if _, err := dev.ApplyPreset(ctx, bad); err == nil {
+			t.Errorf("invalid %s accepted", name)
+		}
+	}
+	if _, err := dev.SetWifiMode(ctx, WifiDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if got := commandStrings(port)[n:]; len(got) != 1 {
+		t.Errorf("sent %q for invalid presets", got)
+	}
+}

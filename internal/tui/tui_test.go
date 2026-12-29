@@ -1,9 +1,16 @@
 package tui
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"samuelks.com/rfx/rfxtest"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
@@ -24,6 +31,10 @@ func newTestTUI(t *testing.T, width, height int) *tui {
 	t.Cleanup(scr.Fini)
 	return &tui{
 		screen:       scr,
+		logger:       slog.New(slog.DiscardHandler),
+		cmds:         make(chan command, 8),
+		results:      make(chan result),
+		lcdEnabled:   setting[bool]{want: true, have: true},
 		config:       rfx.SweepConfig{AmpTop: 0, AmpBottom: -100},
 		wifiChannels: channelsOf(bandplan.Builtin(bandplan.NameWiFi24)),
 		vtxChannels:  channelsOf(bandplan.Builtin(bandplan.NameFPV58)),
@@ -102,7 +113,7 @@ func TestDrawTraceScalesToWidth(t *testing.T) {
 
 func TestDrawChannelsMarksStrongest(t *testing.T) {
 	tt := newTestTUI(t, 32+14*5+1, 24)
-	tt.wifi = true
+	tt.overlay.want = overlayWiFi
 	samples := make([]float32, 100)
 	for i := range samples {
 		samples[i] = -90
@@ -127,13 +138,12 @@ func TestDrawTooSmallDoesNotPanic(t *testing.T) {
 	tt := newTestTUI(t, 20, 4)
 	tt.sweep = &rfx.Sweep{Start: rfx.MHz, Step: rfx.KHz, Samples: []float32{-50}}
 	tt.draw()
-	tt.wifi = true
+	tt.overlay.want = overlayWiFi
 	tt.draw()
 }
 
 func TestDrawSnifferMode(t *testing.T) {
 	tt := newTestTUI(t, 80, 24)
-	tt.logger = slog.New(slog.DiscardHandler)
 	tt.handleMessage(&rfx.SnifferConfig{})
 	tt.draw()
 	if !strings.Contains(tt.row(1), "sniffer mode") {
@@ -143,5 +153,137 @@ func TestDrawSnifferMode(t *testing.T) {
 	tt.draw()
 	if strings.Contains(tt.row(1), "sniffer mode") {
 		t.Error("sniffer mode notice shown while sweeping")
+	}
+}
+
+func TestDrawMarkerNearTop(t *testing.T) {
+	for _, peak := range []int{0, 50, 111} {
+		for _, level := range []float32{0, -2, -8, -50} {
+			tt := newTestTUI(t, 80, 24)
+			tt.status = "busy..."
+			samples := make([]float32, 112)
+			for i := range samples {
+				samples[i] = -90
+			}
+			samples[peak] = level
+			tt.handleMessage(&rfx.Sweep{Start: 2400 * rfx.MHz, Step: rfx.MHz, Samples: samples})
+			tt.draw()
+			var plot strings.Builder
+			for y := 1; y < 22; y++ {
+				plot.WriteString(tt.row(y)[leftWidth:] + "\n")
+			}
+			for _, want := range []string{fmt.Sprintf("%d.000", 2400+peak), fmt.Sprintf("%.1f", level), "V"} {
+				if !strings.Contains(plot.String(), want) {
+					t.Errorf("peak %d at %v dBm: %q not shown", peak, level, want)
+				}
+			}
+			if !strings.Contains(tt.row(0), "busy...") {
+				t.Errorf("peak %d at %v dBm: status line overwritten: %q", peak, level, tt.row(0))
+			}
+		}
+	}
+}
+
+func TestCalculatorChangeShown(t *testing.T) {
+	tt := newTestTUI(t, 80, 24)
+	tt.handleMessage(&rfx.CalculatorChange{Mode: rfx.CalculatorMaxHold})
+	tt.draw()
+	if !strings.Contains(tt.row(0), "MaxHold") {
+		t.Errorf("got %q", tt.row(0))
+	}
+}
+
+func TestSettingChange(t *testing.T) {
+	errFailed := errors.New("failed")
+	s := setting[bool]{want: true, have: true}
+	off := s.change(false)
+	on := s.change(true)
+	off(errFailed)
+	if !s.want {
+		t.Error("a failure undid a later change")
+	}
+	on(errFailed)
+	if !s.want || !s.have {
+		t.Errorf("after two failures: %+v, want the device's value", s)
+	}
+	off = s.change(false)
+	on = s.change(true)
+	off(nil)
+	on(errFailed)
+	if s.want || s.have {
+		t.Errorf("after turning on failed: %+v, want off", s)
+	}
+}
+
+// press sends key presses to the event loop, then waits for n commands to
+// reach the device.
+func press(t *testing.T, tt *tui, port *rfxtest.Device, keys string, n int) {
+	t.Helper()
+	for _, k := range keys {
+		tt.screen.EventQ() <- tcell.NewEventKey(tcell.KeyRune, string(k), tcell.ModNone)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(port.Commands()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d commands, want %d", len(port.Commands()), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCommandsInOrderAndRestored(t *testing.T) {
+	port := rfxtest.NewDevice(func(cmd []byte) []byte {
+		switch {
+		case string(cmd) == "C0":
+			return []byte("#C2-M:006,005,01.34\r\n#C2-F:2400000,0855854,0000,-120,0112,1,000,0015000,2700000,0600000,00510,0000,000\r\n")
+		case strings.HasPrefix(string(cmd), "C+"):
+			return []byte("#" + string(cmd) + "\r\n")
+		}
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dev, err := rfx.New(ctx, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close() //nolint:errcheck // test cleanup
+	tt := newTestTUI(t, 80, 24)
+	tt.dev = dev
+	n := len(port.Commands())
+	done := make(chan error, 1)
+	go func() { done <- tt.loop(ctx) }()
+	press(t, tt, port, "lmrms", n+5)
+	press(t, tt, port, "q", 0)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, cmd := range port.Commands()[n:] {
+		got = append(got, string(cmd))
+	}
+	want := []string{"L0", "C+\x04", "C+\x00", "C+\x04", "D1", "D0", "L1"}
+	if !slices.Equal(got, want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
+func TestFailedOverlayIsUndone(t *testing.T) {
+	tt := newTestTUI(t, 80, 24)
+	tt.toggleOverlay(overlayWiFi, "select WiFi range", 0, 0)
+	if tt.overlay.want != overlayWiFi {
+		t.Fatal("overlay not shown at once")
+	}
+	tt.finish(result{<-tt.cmds, errors.New("failed")})
+	if tt.overlay.want != overlayNone || !tt.statusErr {
+		t.Errorf("after a failure: overlay %v, status %q", tt.overlay.want, tt.status)
+	}
+	// A full queue is reported and leaves the overlay alone.
+	for range cap(tt.cmds) {
+		tt.cmds <- command{}
+	}
+	tt.toggleOverlay(overlayFPV, "select FPV range", 0, 0)
+	if tt.overlay.want != overlayNone || !strings.Contains(tt.status, "busy") {
+		t.Errorf("with a full queue: overlay %v, status %q", tt.overlay.want, tt.status)
 	}
 }

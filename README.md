@@ -54,10 +54,13 @@ with its limits, and `rfxui` offers a choice of board.
 In the terminal display, `w` shows WiFi 2.4 GHz channel power, `v` names the
 5.8 GHz FPV channels at the peak, `m`/`r` switch between max hold and
 realtime, `h`/`c` hold and continue, `l` toggles the LCD, `s` mirrors the
-device screen, and `q` or Esc quits.
+device screen, and `q` or Esc quits. Quitting turns the LCD back on and the
+screen mirroring off if they were changed.
 
 In `rfxui`, Esc closes the preset editor, or the window when the editor is
-not open. Device errors are shown at the bottom of the sidebar.
+not open. Device errors are shown at the bottom of the sidebar. The max hold
+trace and the heat map can be hidden, and "Reset Traces" restarts both. The
+heat map gives recent sweeps more weight.
 
 `serve` listens on `localhost:8080` by default (`-addr` changes it). The page
 shows the spectrum, max hold and waterfall, and can change the frequency
@@ -128,6 +131,8 @@ return dev.Err() // nil if the subscription ended because of Close
   covers the request and otherwise select one that does. `dev.BoardFor`
   shows the choice without sending anything. A range no board can sweep is
   an `*rfx.RangeError` matching `rfx.ErrOutOfRange`.
+- `dev.ApplyPreset` selects a preset's board and sets its range, amplitude and
+  calculator mode without storing it.
 - Each subscription is buffered independently. A slow subscriber loses its
   oldest sweeps, never device state, and never delays the device.
 - Frequencies are `rfx.Frequency` values in hertz. Levels are in dBm.

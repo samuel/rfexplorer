@@ -131,6 +131,9 @@ func (d *enumDropdown) Layout(gtx layout.Context, th *material.Theme) layout.Dim
 // Callers must check the Pending* flags after Layout and handle them.
 type presetEditor struct {
 	Active bool
+	// Opened counts how often the editor was opened, which tells whether it
+	// still shows what a command was started from; see CloseIf.
+	Opened int
 	IsNew  bool
 	Index  int
 	// MaxPresets is the number of preset slots on the device.
@@ -152,6 +155,9 @@ type presetEditor struct {
 	saveBtn   widget.Clickable
 	deleteBtn widget.Clickable
 	cancelBtn widget.Clickable
+	keepBtn   widget.Clickable
+	// confirmDelete is set while asking whether to delete the preset.
+	confirmDelete bool
 
 	PendingApply  bool
 	PendingSave   bool
@@ -223,8 +229,18 @@ func markerModeIndex(m rfx.MarkerMode) int {
 	return int(m)
 }
 
+// CloseIf closes the editor unless it was opened again after opened was read
+// from Opened.
+func (e *presetEditor) CloseIf(opened int) {
+	if e.Opened == opened {
+		e.Active = false
+	}
+}
+
 func (e *presetEditor) OpenPreset(p *rfx.Preset, bandSetName string) {
 	e.Active = true
+	e.Opened++
+	e.confirmDelete = false
 	e.IsNew = false
 	e.Index = p.Index
 	e.nameInput.SetText(p.Name)
@@ -244,6 +260,8 @@ func (e *presetEditor) OpenPreset(p *rfx.Preset, bandSetName string) {
 
 func (e *presetEditor) OpenNew(index int, bandSetName string) {
 	e.Active = true
+	e.Opened++
+	e.confirmDelete = false
 	e.IsNew = true
 	e.Index = index
 	e.nameInput.SetText("")
@@ -343,8 +361,14 @@ func (e *presetEditor) Layout(gtx layout.Context, th *material.Theme) layout.Dim
 	if canSave && e.saveBtn.Clicked(gtx) {
 		e.PendingSave = true
 	}
-	if e.deleteBtn.Clicked(gtx) {
+	switch {
+	case !e.confirmDelete:
+		e.confirmDelete = e.deleteBtn.Clicked(gtx)
+	case e.deleteBtn.Clicked(gtx):
 		e.PendingDelete = true
+		e.confirmDelete = false
+	case e.keepBtn.Clicked(gtx):
+		e.confirmDelete = false
 	}
 	if e.cancelBtn.Clicked(gtx) {
 		e.PendingCancel = true
@@ -441,6 +465,17 @@ func (e *presetEditor) Layout(gtx layout.Context, th *material.Theme) layout.Dim
 				)
 			})
 		case total - 1: // Delete (existing only) + Cancel
+			if e.confirmDelete {
+				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					// Keep takes the place of Delete, so a double click
+					// doesn't delete the preset.
+					return layout.Flex{}.Layout(gtx,
+						layout.Flexed(1, material.Button(th, &e.keepBtn, "Keep").Layout),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+						layout.Flexed(1, material.Button(th, &e.deleteBtn, "Delete Slot").Layout),
+					)
+				})
+			}
 			return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
