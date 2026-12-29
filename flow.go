@@ -26,8 +26,8 @@ type sentCommand struct {
 }
 
 // reserve records a command of size bytes sent at now. If it would overflow
-// the device's buffer, nothing is recorded and wait is the longest it can
-// take for room to become available.
+// the device's buffer, nothing is recorded and wait is the time until the
+// oldest command is assumed consumed if no sweep arrives.
 func (w *txWindow) reserve(size int, now time.Time) (wait time.Duration, ok bool) {
 	// Without sweeps to count, fall back to assuming commands are consumed
 	// after a while.
@@ -37,7 +37,11 @@ func (w *txWindow) reserve(size int, now time.Time) (wait time.Duration, ok bool
 		}
 	}
 	if len(w.pending) > 0 && w.bytes+size > deviceRxBuffer {
-		return commandTimeout, false
+		since := w.pending[0].at
+		if w.lastSweep.After(since) {
+			since = w.lastSweep
+		}
+		return since.Add(commandTimeout).Sub(now), false
 	}
 	w.pending = append(w.pending, sentCommand{size: size, at: now})
 	w.bytes += size

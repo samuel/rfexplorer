@@ -30,8 +30,9 @@ go build ./cmd/rfxui && ./rfxui -dev /dev/ttyUSB0
 ```
 
 The serial device is taken from `-dev`, then the `RFX_DEVICE` environment
-variable; without either, the first USB serial port using the RF Explorer's
-CP210x bridge is used. The baud rate defaults to 500000; `-baud 0` tries
+variable; without either, the USB serial port using the RF Explorer's CP210x
+bridge is used. Many other boards use the same bridge, so if several are
+connected you have to choose one with `-dev`. The baud rate defaults to 500000; `-baud 0` tries
 500000 and then 115200, but commands sent at the wrong rate can confuse the
 device, so prefer giving the rate.
 

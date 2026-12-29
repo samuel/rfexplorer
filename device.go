@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -85,6 +86,9 @@ type Device struct {
 
 	// reqMu serializes commands that wait for a response.
 	reqMu ctxMutex
+	// presetsLate is set when a preset command wasn't answered in time, so
+	// its answer may still arrive. Protected by reqMu.
+	presetsLate bool
 	// txMu serializes writes to the port.
 	txMu ctxMutex
 	// txReady is signaled when the device may have room for another command.
@@ -108,11 +112,16 @@ type Device struct {
 	inputStage  InputStage
 	calibration []byte
 	screenDump  bool
+	// maxPoints is the most sweep points the device has reported or been
+	// asked for, or zero before its first configuration.
+	maxPoints int
 }
 
 // Open connects to the RF Explorer on the serial device at path, or on the
-// first port FindPorts returns if path is empty. With WithBaudRate(0), each
-// of DetectBaudRates is tried, sharing the time left in ctx. See New.
+// one FindPorts returns if path is empty. If there are several, it returns
+// ErrMultipleDevices rather than send commands to a device that may not be an
+// RF Explorer. With WithBaudRate(0), each of DetectBaudRates is tried, sharing
+// the time left in ctx. See New.
 func Open(ctx context.Context, path string, opts ...Option) (*Device, error) {
 	o := options{baud: DefaultBaudRate}
 	for _, opt := range opts {
@@ -122,6 +131,9 @@ func Open(ctx context.Context, path string, opts ...Option) (*Device, error) {
 		ports, err := FindPorts()
 		if err != nil {
 			return nil, err
+		}
+		if len(ports) > 1 {
+			return nil, fmt.Errorf("%w: %s", ErrMultipleDevices, strings.Join(ports, ", "))
 		}
 		path = ports[0]
 	}
@@ -385,11 +397,14 @@ func (d *Device) InputStage() InputStage {
 }
 
 // Calibration returns the embedded amplitude calibration offsets in dB for
-// the selected RF board, or nil if the device hasn't reported any. The
-// device applies its calibration itself; the offsets are informational.
+// the selected RF board, or nil if the device hasn't reported any. Expansion
+// boards store theirs separately, so it is nil for them. The device applies its calibration itself; the offsets are informational.
 func (d *Device) Calibration() []float64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	if d.activeModuleLocked() != ModuleMain {
+		return nil
+	}
 	return calibrationOffsetsDB(d.activeModelLocked(), d.calibration)
 }
 
@@ -452,6 +467,7 @@ func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, e
 	if err := validateAmplitude(req.AmpTop, req.AmpBottom); err != nil {
 		return SweepConfig{}, err
 	}
+	req.Start, req.Stop = req.Start.roundKHz(), req.Stop.roundKHz()
 	startKHz, stopKHz := int(req.Start/KHz), int(req.Stop/KHz)
 
 	if err := d.lock(ctx, d.reqMu); err != nil {
@@ -475,6 +491,7 @@ func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, e
 		rbwKHz = (stopKHz - startKHz + points/2) / points
 		if rbwKHz >= 3 && rbwKHz < 620 {
 			rbw = fmt.Sprintf(",%05d", rbwKHz)
+			d.expectPoints(points)
 		}
 	}
 
@@ -602,10 +619,34 @@ func (d *Device) SetSweepPoints(ctx context.Context, points int) (SweepConfig, e
 	if !d.SupportsHighRes() {
 		return SweepConfig{}, ErrUnsupported
 	}
+	d.expectPoints(points)
 	cfg := d.Config()
 	return d.configCommand(ctx, cmd, cfg.Points != points, true, func(c *SweepConfig) bool {
 		return c.Points == points
 	})
+}
+
+// expectPoints allows for sweeps of n points before the device reports them.
+func (d *Device) expectPoints(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.maxPoints > 0 {
+		d.maxPoints = max(d.maxPoints, n)
+	}
+}
+
+// setFrameLimits sets the longest frames f accepts to what the device can
+// send in its current configuration.
+func (d *Device) setFrameLimits(f *framer) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	f.maxSweep, f.maxRaw = 0, 0
+	if d.maxPoints > 0 {
+		f.maxSweep = max(d.maxPoints, defaultMaxPayload)
+		if !d.sniffing {
+			f.maxRaw = defaultMaxPayload
+		}
+	}
 }
 
 // SetAmplitudeOffset sets the offset in dB, from -100 to 100, that the device
@@ -787,6 +828,9 @@ func (d *Device) Presets(ctx context.Context) ([]Preset, error) {
 		return nil, err
 	}
 	defer d.reqMu.unlock()
+	if err := d.awaitLatePresets(ctx); err != nil {
+		return nil, err
+	}
 	var presets []Preset
 	_, err := d.request(ctx, []byte("CP\x00"), func(msg Message) bool {
 		switch msg := msg.(type) {
@@ -798,9 +842,25 @@ func (d *Device) Presets(ctx context.Context) ([]Preset, error) {
 		return false
 	})
 	if err != nil {
+		d.presetsLate = true
 		return nil, err
 	}
 	return presets, nil
+}
+
+// awaitLatePresets makes sure that the answer to a preset command that timed
+// out can't be taken for the answer to the next one. The device answers in
+// order, so once it reports its configuration no earlier answer is left.
+// reqMu must be held.
+func (d *Device) awaitLatePresets(ctx context.Context) error {
+	if !d.presetsLate {
+		return nil
+	}
+	if _, err := d.requestConfig(ctx); err != nil && !errors.Is(err, ErrWrongMode) {
+		return err
+	}
+	d.presetsLate = false
+	return nil
 }
 
 // WritePreset stores a preset on the device and waits for it to be
@@ -859,12 +919,16 @@ func (d *Device) writePreset(ctx context.Context, p *Preset) error {
 		return err
 	}
 	defer d.reqMu.unlock()
+	if err := d.awaitLatePresets(ctx); err != nil {
+		return err
+	}
 	w := d.waiters.add(func(msg Message) bool { return msg.Kind() == KindPresetsEnd })
 	if err := d.write(ctx, encodePreset(p)); err != nil {
 		d.waiters.remove(w)
 		return err
 	}
 	_, err := d.await(ctx, w)
+	d.presetsLate = err != nil
 	return err
 }
 
@@ -906,6 +970,10 @@ func (d *Device) SetScreenDump(ctx context.Context, enabled bool) error {
 	if enabled {
 		cmd = "D1"
 	}
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
 	if err := d.SendRaw(ctx, []byte(cmd)); err != nil {
 		return err
 	}
@@ -1165,6 +1233,7 @@ func (d *Device) readLoop() {
 				msg = &ProtocolError{Frame: bytes.Clone(frame), Err: err}
 			}
 			d.updateState(msg)
+			d.setFrameLimits(&f)
 			d.waiters.deliver(msg)
 			d.subsMu.Lock()
 			for _, s := range d.subs {
@@ -1216,6 +1285,7 @@ func (d *Device) updateState(msg Message) {
 	case *SweepConfig:
 		d.mu.Lock()
 		d.config = *msg
+		d.maxPoints = max(d.maxPoints, msg.Points)
 		d.sniffing = false
 		if msg.MaxFreq > 0 {
 			b := &d.boards[msg.Module()]

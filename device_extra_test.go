@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"samuelks.com/rfx/rfxtest"
+	"samuelks.com/serial"
 )
 
 // sniffingAnalyzer extends fakeAnalyzer with sniffer mode, input stage and
@@ -301,6 +302,56 @@ func TestPresetJSON(t *testing.T) {
 	}
 	if _, err := json.Marshal(Preset{Calculator: CalculatorInvalid}); err == nil {
 		t.Error("invalid calculator mode marshaled")
+	}
+}
+
+// A mode this package doesn't know must not break exporting presets.
+func TestPresetJSONUnknownModes(t *testing.T) {
+	p := testPreset
+	p.Calculator, p.Marker = 7, 9
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"calculator":"7"`) || !strings.Contains(string(b), `"marker":"9"`) {
+		t.Errorf("got %s", b)
+	}
+	var got Preset
+	if err := json.Unmarshal(b, &got); err != nil || got != p {
+		t.Errorf("round trip %+v, %v, want %+v", got, err, p)
+	}
+	if err := got.Validate(); err == nil {
+		t.Error("preset with unknown modes accepted for writing")
+	}
+}
+
+func TestFindPorts(t *testing.T) {
+	defer func(f func() ([]serial.PortInfo, error)) { listPorts = f }(listPorts)
+	port := func(path, location string, pid uint16) serial.PortInfo {
+		return serial.PortInfo{Path: path, USB: &serial.USBInfo{VendorID: cp210xVID, ProductID: pid, SerialNumber: "0001", Location: location}}
+	}
+	var ports []serial.PortInfo
+	listPorts = func() ([]serial.PortInfo, error) { return ports, nil }
+
+	ports = []serial.PortInfo{{Path: "/dev/ttyS0"}, port("/dev/other", "1", 0x1234)}
+	if _, err := Open(testContext(t), ""); !errors.Is(err, ErrNoDevice) {
+		t.Errorf("Open without a device = %v, want ErrNoDevice", err)
+	}
+
+	// One device listed by two drivers.
+	ports = append(ports, port("/dev/a", "2", cp210xPID), port("/dev/b", "2", cp210xPID))
+	if got, err := FindPorts(); err != nil || !slices.Equal(got, []string{"/dev/a"}) {
+		t.Errorf("FindPorts = %q, %v, want one port for the device", got, err)
+	}
+
+	defer func(f func(string, BaudRate) (io.ReadWriteCloser, error)) { openPort = f }(openPort)
+	openPort = func(path string, _ BaudRate) (io.ReadWriteCloser, error) {
+		t.Errorf("opened %s", path)
+		return nil, errors.New("not expected")
+	}
+	ports = append(ports, port("/dev/c", "3", cp210xPID))
+	if _, err := Open(testContext(t), ""); !errors.Is(err, ErrMultipleDevices) || !strings.Contains(err.Error(), "/dev/a, /dev/c") {
+		t.Errorf("Open with two devices = %v, want ErrMultipleDevices listing them", err)
 	}
 }
 

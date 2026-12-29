@@ -7,10 +7,8 @@ import (
 	"image"
 	"image/color"
 	"log/slog"
-	"math"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"gioui.org/app"
@@ -324,11 +322,11 @@ func formatMHz(f rfx.Frequency) string {
 
 // parseMHz parses a frequency entered in MHz.
 func parseMHz(s string) (rfx.Frequency, error) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+	f, err := rfx.ParseFrequency(s + "MHz")
+	if err != nil {
 		return 0, fmt.Errorf("invalid frequency %q", s)
 	}
-	return rfx.Frequency(math.Round(v * float64(rfx.MHz))), nil
+	return f, nil
 }
 
 // refreshPresets reads the presets from the device. done, if set, runs

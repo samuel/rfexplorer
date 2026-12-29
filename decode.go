@@ -18,6 +18,7 @@ const presetFrameLen = 33
 var (
 	errFrameLength = errors.New("frame length does not match its header")
 	errEarlyEnd    = errors.New("transmission ended early")
+	errEmptySweep  = errors.New("sweep has no samples")
 )
 
 // decode converts a frame, as produced by framer, into a message. Frames
@@ -44,7 +45,7 @@ func decode(b []byte) (Message, error) {
 }
 
 func decodeBinary(b []byte) (Message, error) {
-	if bytes.HasSuffix(b, eeot) {
+	if isSweepFrame(b[1]) && bytes.HasSuffix(b, eeot) {
 		return nil, errEarlyEnd
 	}
 	n, isBinary, ok := binaryFrameLen(b)
@@ -56,9 +57,9 @@ func decodeBinary(b []byte) (Message, error) {
 	}
 	switch b[1] {
 	case 'S', 's':
-		return decodeSweep(b[3:]), nil
+		return decodeSweep(b[3:])
 	case 'z':
-		return decodeSweep(b[4:]), nil
+		return decodeSweep(b[4:])
 	case 'D':
 		return &ScreenImage{Data: bytes.Clone(b[2:])}, nil
 	case 'R':
@@ -75,12 +76,15 @@ func decodeBinary(b []byte) (Message, error) {
 
 // decodeSweep converts sweep samples to dBm. Each sample is an unsigned byte
 // holding the amplitude in units of -0.5 dBm, so 0x11 is -8.5 dBm.
-func decodeSweep(b []byte) *Sweep {
+func decodeSweep(b []byte) (Message, error) {
+	if len(b) == 0 {
+		return nil, errEmptySweep
+	}
 	samples := make([]float32, len(b))
 	for i, v := range b {
 		samples[i] = -float32(v) / 2
 	}
-	return &Sweep{Samples: samples}
+	return &Sweep{Samples: samples}, nil
 }
 
 func decodePreset(b []byte) (Message, error) {

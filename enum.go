@@ -2,6 +2,8 @@ package rfx
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -84,22 +86,30 @@ func (m CalculatorMode) valid() bool {
 	return m >= CalculatorNormal && m <= CalculatorMaxHistorical
 }
 
-// MarshalText implements encoding.TextMarshaler using the mode's name.
+// MarshalText implements encoding.TextMarshaler using the mode's name, or its
+// number for a mode this package doesn't know.
 func (m CalculatorMode) MarshalText() ([]byte, error) {
 	if !m.valid() {
+		if m >= 0 && m <= math.MaxUint8 {
+			return strconv.AppendInt(nil, int64(m), 10), nil
+		}
 		return nil, fmt.Errorf("rfx: invalid calculator mode %d", int(m))
 	}
 	return []byte(m.String()), nil
 }
 
 // UnmarshalText implements encoding.TextUnmarshaler. Names are case
-// insensitive.
+// insensitive, and numbers are accepted.
 func (m *CalculatorMode) UnmarshalText(b []byte) error {
 	for v := CalculatorNormal; v <= CalculatorMaxHistorical; v++ {
 		if strings.EqualFold(v.String(), string(b)) {
 			*m = v
 			return nil
 		}
+	}
+	if v, err := strconv.ParseUint(string(b), 10, 8); err == nil {
+		*m = CalculatorMode(v)
+		return nil
 	}
 	return fmt.Errorf("rfx: unknown calculator mode %q", b)
 }
@@ -122,22 +132,27 @@ const (
 	MarkerManual MarkerMode = 2 // Manual
 )
 
-// MarshalText implements encoding.TextMarshaler using the mode's name.
+// MarshalText implements encoding.TextMarshaler using the mode's name, or its
+// number for a mode this package doesn't know.
 func (m MarkerMode) MarshalText() ([]byte, error) {
 	if m > MarkerManual {
-		return nil, fmt.Errorf("rfx: invalid marker mode %d", m)
+		return strconv.AppendInt(nil, int64(m), 10), nil
 	}
 	return []byte(m.String()), nil
 }
 
 // UnmarshalText implements encoding.TextUnmarshaler. Names are case
-// insensitive.
+// insensitive, and numbers are accepted.
 func (m *MarkerMode) UnmarshalText(b []byte) error {
 	for v := MarkerPeak; v <= MarkerManual; v++ {
 		if strings.EqualFold(v.String(), string(b)) {
 			*m = v
 			return nil
 		}
+	}
+	if v, err := strconv.ParseUint(string(b), 10, 8); err == nil {
+		*m = MarkerMode(v)
+		return nil
 	}
 	return fmt.Errorf("rfx: unknown marker mode %q", b)
 }

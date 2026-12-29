@@ -24,14 +24,15 @@ func TestTxWindow(t *testing.T) {
 	if ok {
 		t.Fatal("command accepted beyond the device buffer")
 	}
-	if wait != commandTimeout {
-		t.Errorf("wait %v out of range", wait)
+	// The oldest command was sent 16 ms earlier.
+	if want := commandTimeout - 16*time.Millisecond; wait != want {
+		t.Errorf("wait %v, want %v", wait, want)
 	}
 
 	// The sweep in progress when a command was sent doesn't consume it.
 	w.sweep(now)
-	if _, ok := w.reserve(4, now); ok {
-		t.Fatal("command accepted after a partial sweep")
+	if wait, ok := w.reserve(4, now); ok || wait != commandTimeout {
+		t.Fatalf("after a partial sweep: accepted %v, wait %v, want the full timeout", ok, wait)
 	}
 	// Each further sweep consumes one command.
 	tick(200 * time.Millisecond)

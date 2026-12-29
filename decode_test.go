@@ -17,7 +17,9 @@ func TestDecode(t *testing.T) {
 		{"sweep ext", cat("$s", 1, bytes.Repeat([]byte{0x64}, 16)), &Sweep{Samples: repeatFloat(-50, 16)}},
 		{"sweep ext 4096", cat("$s", 0, bytes.Repeat([]byte{0x02}, 4096)), &Sweep{Samples: repeatFloat(-1, 4096)}},
 		{"sweep large", cat("$z", 0x01, 0x2c, bytes.Repeat([]byte{0xc8}, 300)), &Sweep{Samples: repeatFloat(-100, 300)}},
-		{"sweep empty", cat("$S", 0), &Sweep{Samples: []float32{}}},
+		{"raw ending in the early end marker", cat("$R", 6, 0, "a", eeot), &RawData{Data: cat("a", eeot)}},
+		{"screen ending in the early end marker", cat("$D", screen[:screenDataLen-len(eeot)], eeot),
+			&ScreenImage{Data: cat(screen[:screenDataLen-len(eeot)], eeot)}},
 		{"screen", cat("$D", screen), &ScreenImage{Data: screen}},
 		{"raw", cat("$R", 3, 0, "abc"), &RawData{Data: []byte("abc")}},
 		{"calibration", cat("$q", 3, 0x02, 0xfe, 0x00), &Calibration{Data: []byte{0x02, 0xfe, 0x00}}},
@@ -85,6 +87,8 @@ func TestDecodeErrors(t *testing.T) {
 	}{
 		{"sweep shorter than count", cat("$S", 5, "AB")},
 		{"sweep longer than count", cat("$S", 1, "AB")},
+		{"sweep empty", cat("$S", 0)},
+		{"large sweep empty", cat("$z", 0, 0)},
 		{"sweep without count", []byte("$S")},
 		{"large sweep without count", cat("$z", 1)},
 		{"screen short", cat("$D", make([]byte, 100))},
@@ -139,6 +143,7 @@ func TestCalibrationOffsets(t *testing.T) {
 		{"WSUB3G", ModelWSUB3G, data, 154, 1, -3},
 		{"WSUB1G", ModelWSUB1G, data, 43, 0, 0},
 		{"WSUB1G Plus short data", ModelWSUB1GPlus, data, 154, 1, -3},
+		{"no table", Model24G, data, 0, 0, 0},
 		{"6G short data", Model6G, data[:100], 0, 0, 0},
 		{"no data", ModelWSUB3G, nil, 0, 0, 0},
 	} {

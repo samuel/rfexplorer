@@ -50,7 +50,7 @@ func (p *Preset) Validate() error {
 
 // validateRange checks a frequency range. The device works in whole kHz.
 func validateRange(start, stop Frequency) error {
-	if start < 0 || stop > maxFreq || start/KHz >= stop/KHz {
+	if start < 0 || stop > maxFreq || start.roundKHz() >= stop.roundKHz() {
 		return fmt.Errorf("rfx: frequency range %s to %s is invalid", start, stop)
 	}
 	return nil
@@ -83,8 +83,8 @@ func encodePreset(p *Preset) []byte {
 	buf[4] = 0x01
 	buf[5] = byte(p.Index)
 	copy(buf[6:6+maxPresetNameLen], p.Name)
-	binary.LittleEndian.PutUint32(buf[20:24], uint32(p.Start/KHz))
-	binary.LittleEndian.PutUint32(buf[24:28], uint32(p.Stop/KHz))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(p.Start.roundKHz()/KHz))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(p.Stop.roundKHz()/KHz))
 	buf[28] = byte(p.Calculator)
 	buf[29] = byte(int8(p.AmpTop))
 	buf[30] = byte(int8(p.AmpBottom))

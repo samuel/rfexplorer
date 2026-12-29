@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -538,6 +539,60 @@ func TestRequestTimeout(t *testing.T) {
 	}
 }
 
+// The late answer to a preset command that timed out must not acknowledge the
+// next one.
+func TestLatePresetAnswer(t *testing.T) {
+	var ignore atomic.Bool
+	ignore.Store(true)
+	port := rfxtest.NewDevice(func(cmd []byte) []byte {
+		if string(cmd) == "C0" {
+			return []byte("#PCK\r\n" + testSetup + testConfigExp) // the late answer first
+		}
+		if bytes.HasPrefix(cmd, []byte("CP")) && !ignore.Load() {
+			return []byte("#PCK\r\n")
+		}
+		return nil
+	})
+	dev, err := New(testContext(t), port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close() //nolint:errcheck // not under test
+	short := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	for name, first := range map[string]func() error{
+		"Presets":     func() error { _, err := dev.Presets(short()); return err },
+		"WritePreset": func() error { return dev.WritePreset(short(), testPreset) },
+	} {
+		ignore.Store(true)
+		if err := first(); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("%s = %v, want a timeout", name, err)
+		}
+		// The next command isn't answered, only the previous one, late.
+		n := len(port.Commands())
+		if err := dev.WritePreset(short(), testPreset); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("after %s: %v, want a timeout", name, err)
+		}
+		if cmds := commandStrings(port)[n:]; len(cmds) != 2 || cmds[0] != "C0" {
+			t.Errorf("after %s: sent %q, want the config requested first", name, cmds)
+		}
+		ignore.Store(false)
+		if err := dev.WritePreset(testContext(t), testPreset); err != nil {
+			t.Fatalf("after %s: %s", name, err)
+		}
+		n = len(port.Commands())
+		if err := dev.WritePreset(testContext(t), testPreset); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(port.Commands()) - n; got != 1 {
+			t.Errorf("%d commands sent once in step, want 1", got)
+		}
+	}
+}
+
 func TestSetSweep(t *testing.T) {
 	a := &fakeAnalyzer{}
 	dev, port := newTestDevice(t, a)
@@ -595,7 +650,7 @@ func TestSetSweep(t *testing.T) {
 	}{
 		{"reversed range", SweepRequest{Start: 2500 * MHz, Stop: 2400 * MHz, AmpBottom: -120}},
 		{"empty range", SweepRequest{Start: 2400 * MHz, Stop: 2400 * MHz, AmpBottom: -120}},
-		{"range under 1 kHz", SweepRequest{Start: 2400 * MHz, Stop: 2400*MHz + 999, AmpBottom: -120}},
+		{"range under 1 kHz", SweepRequest{Start: 2400 * MHz, Stop: 2400*MHz + 499, AmpBottom: -120}},
 		{"negative start", SweepRequest{Start: -1, Stop: 2400 * MHz, AmpBottom: -120}},
 		{"stop too high", SweepRequest{Start: 2400 * MHz, Stop: 10 * GHz, AmpBottom: -120}},
 		{"top too high", SweepRequest{Start: 2400 * MHz, Stop: 2500 * MHz, AmpTop: 36, AmpBottom: -120}},
@@ -609,6 +664,30 @@ func TestSetSweep(t *testing.T) {
 	}
 	if got := len(port.Commands()); got != n {
 		t.Errorf("%d commands sent for invalid requests", got-n)
+	}
+}
+
+// Moving the center and back must not narrow the sweep.
+func TestSetSweepRoundsToKHz(t *testing.T) {
+	dev, port := newTestDevice(t, nil)
+	ctx := testContext(t)
+	cfg, err := dev.SetSweep(ctx, SweepRequest{Start: 433*MHz + 600, Stop: 443*MHz + 400, AmpBottom: -120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmds := commandStrings(port); cmds[2] != "C2-F:0433001,0443000,0000,-120" {
+		t.Errorf("sent %q", cmds[2])
+	}
+	span := cfg.Span()
+	for i := range 20 {
+		center := (438 + Frequency(i%2)) * MHz
+		cfg, err = dev.SetSweep(ctx, SweepRequest{Start: center - cfg.Span()/2, Stop: center + cfg.Span()/2, AmpBottom: -120})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := span - cfg.Span(); d > KHz || d < -KHz {
+		t.Errorf("span changed from %s to %s", span, cfg.Span())
 	}
 }
 
@@ -643,8 +722,8 @@ func TestSelectModule(t *testing.T) {
 	if err != nil || !cfg.ExpansionActive {
 		t.Errorf("got %+v, %v", cfg, err)
 	}
-	if cal := dev.Calibration(); len(cal) != 154 {
-		t.Errorf("calibration for WSUB3G has %d entries", len(cal))
+	if cal := dev.Calibration(); cal != nil {
+		t.Errorf("calibration for the WSUB3G expansion: %v, want none", cal)
 	}
 	if _, err := dev.SelectModule(ctx, 2); err == nil {
 		t.Error("invalid module accepted")
@@ -963,6 +1042,48 @@ func TestScreenshot(t *testing.T) {
 	if a.dumping {
 		t.Error("screen dump left on")
 	}
+}
+
+func TestSetScreenDumpWaitsForScreenshot(t *testing.T) {
+	dev, port := newTestDevice(t, nil)
+	n := len(port.Commands())
+	if err := dev.lock(testContext(t), dev.reqMu); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := dev.SetScreenDump(ctx, true); !errors.Is(err, ErrTimeout) {
+		t.Errorf("SetScreenDump during another command = %v, want a timeout", err)
+	}
+	dev.reqMu.unlock()
+	if got := commandStrings(port)[n:]; len(got) != 0 {
+		t.Errorf("sent %q", got)
+	}
+	if err := dev.SetScreenDump(testContext(t), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFrameLimits(t *testing.T) {
+	var d Device
+	var f framer
+	check := func(name string, sweep, raw int) {
+		t.Helper()
+		d.setFrameLimits(&f)
+		if f.maxSweep != sweep || f.maxRaw != raw {
+			t.Errorf("%s: limits %d and %d, want %d and %d", name, f.maxSweep, f.maxRaw, sweep, raw)
+		}
+	}
+	d.expectPoints(200)
+	check("unknown configuration", 0, 0)
+	d.updateState(&SweepConfig{Points: 112})
+	check("standard resolution", defaultMaxPayload, defaultMaxPayload)
+	d.expectPoints(20000)
+	check("more points requested", 20000, defaultMaxPayload)
+	d.updateState(&SweepConfig{Points: 60000})
+	check("more points reported", 60000, defaultMaxPayload)
+	d.updateState(&SnifferConfig{})
+	check("sniffer mode", 60000, 0)
 }
 
 func TestPresetValidate(t *testing.T) {

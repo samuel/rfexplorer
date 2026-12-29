@@ -56,6 +56,9 @@ func (c *Connection) Open(ctx context.Context, timeout time.Duration) (*rfx.Devi
 		}))
 	}
 	dev, err := rfx.Open(ctx, c.Dev, opts...)
+	if errors.Is(err, rfx.ErrMultipleDevices) {
+		return nil, fmt.Errorf("%w; choose one with -dev", err)
+	}
 	if err != nil {
 		name := c.Dev
 		if name == "" {

@@ -51,7 +51,7 @@ func TestParseFrequency(t *testing.T) {
 			t.Errorf("ParseFrequency(%q) = %d, %v; want %d", c.in, int64(got), err, int64(c.want))
 		}
 	}
-	for _, in := range []string{"", "MHz", "abc", "1.2.3MHz", "12 parsecs", "NaN", "InfHz"} {
+	for _, in := range []string{"", "MHz", "abc", "1.2.3MHz", "12 parsecs", "NaN", "InfHz", "1e300GHz", "-1e300", "9223372036854775808"} {
 		if got, err := ParseFrequency(in); err == nil {
 			t.Errorf("ParseFrequency(%q) = %d, want an error", in, int64(got))
 		}

@@ -6,6 +6,13 @@ import "bytes"
 // without a terminator within this many bytes is treated as corrupt.
 const maxLineLen = 1024
 
+// defaultMaxPayload is the longest sweep or capture expected from a device
+// that isn't known to send longer ones. It is the most a "$s" frame can hold.
+const defaultMaxPayload = 4096
+
+// maxCalibrationLen is the size of the device's calibration memory.
+const maxCalibrationLen = 1024
+
 // screenDataLen is the size of the LCD bitmap in a screen dump frame.
 const screenDataLen = 128 * 64 / 8
 
@@ -20,6 +27,11 @@ var eeot = []byte{0xff, 0xfe, 0xff, 0xfe, 0x00}
 // delimited by it, since their payload may contain CRLF. Text frames and
 // anything unrecognized are delimited by the first CRLF.
 type framer struct {
+	// maxSweep and maxRaw are the longest "$z" and "$R" payloads accepted. A
+	// longer one is taken for a corrupt header, which would otherwise hold
+	// back up to 64 KiB of the frames after it. Zero means no limit.
+	maxSweep, maxRaw int
+
 	buf []byte
 	pos int // start of unconsumed data in buf
 }
@@ -43,7 +55,7 @@ func (f *framer) Next() ([]byte, bool) {
 		if len(b) == 0 {
 			return nil, false
 		}
-		frame, consumed := nextFrame(b)
+		frame, consumed := f.nextFrame(b)
 		if consumed == 0 {
 			return nil, false
 		}
@@ -56,7 +68,7 @@ func (f *framer) Next() ([]byte, bool) {
 
 // nextFrame extracts one frame from the start of b. It returns the frame and
 // the number of bytes to consume, or consumed == 0 if b is incomplete.
-func nextFrame(b []byte) (frame []byte, consumed int) {
+func (f *framer) nextFrame(b []byte) (frame []byte, consumed int) {
 	switch b[0] {
 	case '$':
 		n, binary, ok := binaryFrameLen(b)
@@ -65,6 +77,9 @@ func nextFrame(b []byte) (frame []byte, consumed int) {
 		}
 		if !binary {
 			return nextLine(b)
+		}
+		if f.tooLong(b[1], n) {
+			return nextJunk(b)
 		}
 		if isSweepFrame(b[1]) {
 			// An abandoned sweep ends at the marker, which is kept in the
@@ -87,6 +102,21 @@ func nextFrame(b []byte) (frame []byte, consumed int) {
 		return nextLine(b)
 	}
 	return nextJunk(b)
+}
+
+// tooLong reports whether a frame of type c can't be n bytes long, excluding
+// the terminator.
+func (f *framer) tooLong(c byte, n int) bool {
+	var limit int
+	switch c {
+	case 'z':
+		limit = f.maxSweep
+	case 'R':
+		limit = f.maxRaw
+	case 'Q':
+		limit = maxCalibrationLen
+	}
+	return limit > 0 && n-4 > limit
 }
 
 func isSweepFrame(c byte) bool {

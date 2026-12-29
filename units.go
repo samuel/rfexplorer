@@ -22,6 +22,11 @@ func (f Frequency) MHz() float64 {
 	return float64(f) / float64(MHz)
 }
 
+// roundKHz returns f to the nearest whole kHz, the device's resolution.
+func (f Frequency) roundKHz() Frequency {
+	return (f + KHz/2) / KHz * KHz
+}
+
 // String formats f with the largest unit that keeps the value at 1 or above,
 // such as "433.92MHz".
 func (f Frequency) String() string {
@@ -59,7 +64,11 @@ func ParseFrequency(s string) (Frequency, error) {
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, fmt.Errorf("rfx: invalid frequency %q", s)
 	}
-	return Frequency(math.Round(v * float64(unit))), nil
+	hz := math.Round(v * float64(unit))
+	if math.Abs(hz) >= math.MaxInt64 {
+		return 0, fmt.Errorf("rfx: frequency %q is out of range", s)
+	}
+	return Frequency(hz), nil
 }
 
 // MarshalText implements encoding.TextMarshaler.

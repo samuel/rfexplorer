@@ -203,6 +203,35 @@ func TestFramerOverlongLine(t *testing.T) {
 	}
 }
 
+// A corrupt length must not hold back the frames after it.
+func TestFramerLengthLimits(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		frame []byte
+		ok    bool
+	}{
+		{"sweep at the limit", cat("$z", 0x01, 0x2c, payload(300)), true},
+		{"sweep over the limit", cat("$z", 0x01, 0x2d, payload(301)), false},
+		{"capture at the limit", cat("$R", 200, 0, payload(200)), true},
+		{"capture over the limit", cat("$R", 201, 0, payload(201)), false},
+		{"calibration at the limit", cat("$Q", 0, 4, payload(maxCalibrationLen)), true},
+		{"calibration over the limit", cat("$Q", 1, 4, payload(maxCalibrationLen+1)), false},
+	} {
+		f := framer{maxSweep: 300, maxRaw: 200}
+		f.Write(joinFrames([][]byte{c.frame}))
+		got := drain(&f)
+		if ok := len(got) == 1 && bytes.Equal(got[0], c.frame); ok != c.ok {
+			t.Errorf("%s: accepted %v, want %v", c.name, ok, c.ok)
+		}
+	}
+
+	f := framer{maxSweep: 300, maxRaw: 200}
+	f.Write([]byte("$z\xff\xff\x80\x80\r\n#QA:0\r\n"))
+	if got := drain(&f); len(got) != 2 || string(got[1]) != "#QA:0" {
+		t.Errorf("frame after a corrupt length: got %q", got)
+	}
+}
+
 // TestCaptures decodes traffic recorded from a 6G + WSUB3G unit running
 // firmware 1.34. Each capture starts partway through a sweep.
 func TestCaptures(t *testing.T) {
