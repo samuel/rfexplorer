@@ -48,6 +48,9 @@ func (a *sniffingAnalyzer) handle(cmd []byte) []byte {
 			return []byte("#QA:" + string(cmd[1]) + "\r\n")
 		}
 		return nil
+	case len(cmd) == 3 && string(cmd[:2]) == "Cp":
+		// Like the real device, without DSPNoImg.
+		return []byte("DSP:" + string(min(cmd[2], '2')) + "\r\n")
 	case len(cmd) == 3 && string(cmd[:2]) == "CO":
 		a.offset = int(int8(cmd[2]))
 		a.mu.Lock()
@@ -149,6 +152,7 @@ func TestWrongModeSniffer(t *testing.T) {
 		"SelectModule":       func() (SweepConfig, error) { return dev.SelectModule(ctx, ModuleExpansion) },
 		"SetWifiMode":        func() (SweepConfig, error) { return dev.SetWifiMode(ctx, Wifi24GHz) },
 		"SetSweepPoints":     func() (SweepConfig, error) { return dev.SetSweepPoints(ctx, 240) },
+		"SetDSP":             func() (SweepConfig, error) { return SweepConfig{}, dev.SetDSP(ctx, DSPFast) },
 		"SetAmplitudeOffset": func() (SweepConfig, error) { return dev.SetAmplitudeOffset(ctx, 10) },
 	} {
 		if _, err := f(); !errors.Is(err, ErrWrongMode) {
@@ -256,6 +260,9 @@ func TestAmplitudeOffsetAndDSP(t *testing.T) {
 	}
 	if _, err := dev.SetAmplitudeOffset(ctx, 101); err == nil {
 		t.Error("offset out of range accepted")
+	}
+	if err := dev.SetDSP(ctx, DSPNoImg); !errors.Is(err, ErrNotApplied) {
+		t.Errorf("mode the device refuses: %v, want ErrNotApplied", err)
 	}
 	if err := dev.SetDSP(ctx, 4); err == nil {
 		t.Error("invalid DSP mode accepted")

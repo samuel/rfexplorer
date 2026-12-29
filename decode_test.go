@@ -56,6 +56,7 @@ func TestDecode(t *testing.T) {
 		{"end of presets", []byte("#PCK"), &PresetsEnd{}},
 
 		{"unknown text", []byte("#BAT::23,:08,0"), &Unhandled{Data: []byte("#BAT::23,:08,0")}},
+		{"DSP mode", []byte("DSP:2"), &DSPChange{Mode: DSPFast}},
 		{"input stage", []byte("#QA:2"), &InputStageChange{Stage: InputStageLNA25dB}},
 		{"tracking on", []byte("#K1"), &TrackingChange{Enabled: true}},
 		{"tracking off", []byte("#K0"), &TrackingChange{Enabled: false}},

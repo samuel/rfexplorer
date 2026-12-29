@@ -61,7 +61,7 @@ func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args 
 		cfg.Start, cfg.RBW, cfg.ThresholdDBm, cfg.Delay, cfg.Modulation)
 	// The device ignores analyzer commands in sniffer mode; see
 	// rfx.Device.SetSniffer.
-	fmt.Fprintln(os.Stderr, "The device stays in sniffer mode after exit; return to the analyzer from its menu.")
+	fmt.Fprintln(os.Stderr, "The device stays in sniffer mode after exit; return to the analyzer from its menu, or restart it if it's frozen.")
 
 	return printCaptures(ctx, dev, sub, *count, formatCapture, stdout)
 }

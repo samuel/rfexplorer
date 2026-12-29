@@ -42,7 +42,7 @@
 // [Device.SetSniffer] switches the device to sniffer mode, in which it sends
 // captures as [RawData] messages instead of sweeps. Commands the device
 // ignores in this mode return [ErrWrongMode]. No command to leave it is
-// known: return to the analyzer from the device's menu.
+// known: use the device's menu, or restart it if it froze; see SetSniffer.
 //
 // # Messages
 //

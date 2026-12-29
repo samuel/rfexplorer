@@ -28,6 +28,7 @@ const (
 	KindProtocolError
 	KindInputStage
 	KindTracking
+	KindDSP
 
 	// KindAll selects every message.
 	KindAll Kind = 1<<iota - 1
@@ -259,6 +260,11 @@ func (r *RawData) Pulses() []Pulse {
 	return pulses
 }
 
+// DSPChange reports the signal processing mode ("DSP:"), in answer to SetDSP.
+type DSPChange struct {
+	Mode DSP
+}
+
 // InputStageChange reports the selected input stage ("#QA").
 type InputStageChange struct {
 	Stage InputStage
@@ -340,6 +346,7 @@ func (*Unhandled) Kind() Kind               { return KindUnhandled }
 func (*ProtocolError) Kind() Kind           { return KindProtocolError }
 func (*InputStageChange) Kind() Kind        { return KindInputStage }
 func (*TrackingChange) Kind() Kind          { return KindTracking }
+func (*DSPChange) Kind() Kind               { return KindDSP }
 
 func (*Sweep) message()                   {}
 func (*SweepConfig) message()             {}
@@ -356,4 +363,5 @@ func (*RawData) message()                 {}
 func (*Unhandled) message()               {}
 func (*ProtocolError) message()           {}
 func (*InputStageChange) message()        {}
+func (*DSPChange) message()               {}
 func (*TrackingChange) message()          {}

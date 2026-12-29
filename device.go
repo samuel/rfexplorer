@@ -29,7 +29,7 @@ var (
 	// current mode, WiFi analyzer or sniffer.
 	ErrWrongMode = errors.New("rfx: not possible in the device's current mode")
 
-	errSnifferMode = fmt.Errorf("%w: it is in sniffer mode; leave it from the device's menu", ErrWrongMode)
+	errSnifferMode = fmt.Errorf("%w: it is in sniffer mode; leave it from the device's menu, or restart it if it's frozen", ErrWrongMode)
 	errWifiMode    = fmt.Errorf("%w: it is in WiFi mode", ErrWrongMode)
 )
 
@@ -686,14 +686,28 @@ func (d *Device) SetAmplitudeOffset(ctx context.Context, dB int) (SweepConfig, e
 	})
 }
 
-// SetDSP selects the onboard signal processing mode. The device does not
-// acknowledge it. The ASCII digit encoding follows the reference client and
-// has not been verified against hardware.
+// SetDSP selects the onboard signal processing mode. ErrNotApplied reports
+// that the device answered with another mode: a 6G + WSUB3G with firmware 1.34
+// accepts all but DSPNoImg. In sniffer mode it returns ErrWrongMode.
 func (d *Device) SetDSP(ctx context.Context, mode DSP) error {
 	if mode > DSPNoImg {
 		return fmt.Errorf("rfx: invalid DSP mode %d", mode)
 	}
-	return d.SendRaw(ctx, []byte{'C', 'p', '0' + byte(mode)})
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(false); err != nil {
+		return err
+	}
+	msg, err := d.request(ctx, []byte{'C', 'p', '0' + byte(mode)}, func(msg Message) bool { return msg.Kind() == KindDSP })
+	if err != nil {
+		return err
+	}
+	if msg.(*DSPChange).Mode != mode {
+		return ErrNotApplied
+	}
+	return nil
 }
 
 // SetInputStage selects the input attenuator or amplifier on models where
@@ -747,9 +761,11 @@ type SnifferRequest struct {
 // a 6G + WSUB3G with firmware 1.34 it works only with the WSUB3G; with the
 // 6G board active the device ignores it and SetSniffer returns
 // ErrNotApplied. In sniffer mode SetSweep, SelectModule and other
-// analyzer commands return ErrWrongMode; leave it from the device's menu.
-// After Hold, or after the port was closed and reopened, the device stopped
-// answering commands until it was reset from its menu.
+// analyzer commands return ErrWrongMode.
+//
+// In tests with that firmware the device confirmed sniffer mode but then
+// froze, including its screen: it sent no captures, even with a transmitter on
+// the frequency, and answered no commands until it was restarted.
 func (d *Device) SetSniffer(ctx context.Context, req SnifferRequest) (SnifferConfig, error) {
 	freqKHz := int(req.Frequency / KHz)
 	rbwKHz := int(req.RBW / KHz)
@@ -1075,8 +1091,9 @@ func (d *Device) SetBaudRate(ctx context.Context, baud BaudRate) error {
 	return d.SendRaw(ctx, []byte{'c', byte('0' + i)})
 }
 
-// Shutdown powers the device off. Per the UART specification (firmware
-// 1.11+); not exercised against hardware.
+// Shutdown powers the device off (firmware 1.11+). It has to be turned on
+// again by hand. The device doesn't acknowledge the command; it stops sending
+// and answering, but the connection stays open.
 func (d *Device) Shutdown(ctx context.Context) error {
 	return d.SendRaw(ctx, []byte("S"))
 }

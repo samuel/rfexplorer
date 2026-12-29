@@ -85,12 +85,11 @@ library's `rfx.Preset` form, where `index` is the slot minus 1:
 ```
 
 `sniff` switches the device to sniffer mode and prints each capture as runs
-of high (`+`) and low (`-`) samples. On a 6G + WSUB3G it only works with the
-WSUB3G selected, and the device then ignores analyzer commands: return to the
-analyzer from the device's menu. In testing the device stopped answering
-after its port was reopened while sniffing, until it was reset from its
-menu. `sniff` selects the board that covers the frequency, which must be done
-before the device is in sniffer mode.
+of high (`+`) and low (`-`) samples. It is experimental: on a 6G + WSUB3G with
+firmware 1.34 the device confirmed the mode but then froze, including its
+screen. It sent no captures, even with a 433.92 MHz remote nearby, and answered
+no commands until it was restarted. The device ignores the command unless the
+WSUB3G is selected; `sniff` selects the board that covers the frequency.
 
 Library
 -------
@@ -184,8 +183,9 @@ high-resolution sweeps (`$s` and `$z` frames) in particular have not been
 verified on hardware. Sniffer mode is experimental (see above). Signal
 generators are detected and rejected with `rfx.ErrUnsupported`.
 
-`SetInputStage`, `SetDSP`, `Shutdown` and the bit order of `RawData` have not
-been verified on hardware.
+`SetInputStage` and the bit order of `RawData` have not been verified on
+hardware either. The 6G and WSUB3G boards have no input stage or
+high-resolution sweeps to test with.
 
 To check a device after protocol changes, run the smoke test, which changes
 the frequency range and calculator and restores them:

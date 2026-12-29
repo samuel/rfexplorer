@@ -27,13 +27,11 @@ var (
 func decode(b []byte) (Message, error) {
 	var msg Message
 	var err error
-	if len(b) >= 2 {
-		switch b[0] {
-		case '$':
-			msg, err = decodeBinary(b)
-		case '#':
-			msg, err = decodeText(b)
-		}
+	switch {
+	case len(b) >= 2 && b[0] == '$':
+		msg, err = decodeBinary(b)
+	case len(b) >= 2 && b[0] == '#', bytes.HasPrefix(b, []byte("DSP:")):
+		msg, err = decodeText(b)
 	}
 	if err != nil {
 		return nil, err
@@ -180,6 +178,10 @@ func decodeText(b []byte) (Message, error) {
 		// #QA:<input_stage>
 		f := newFields(s[4:])
 		pkt := &InputStageChange{Stage: InputStage(f.int(0))}
+		return pkt, f.err
+	case strings.HasPrefix(s, "DSP:"):
+		f := newFields(s[4:])
+		pkt := &DSPChange{Mode: DSP(f.int(0))}
 		return pkt, f.err
 	case s == "#K0", s == "#K1":
 		return &TrackingChange{Enabled: s == "#K1"}, nil

@@ -287,29 +287,31 @@ func _() {
 	_ = x[KindProtocolError-8192]
 	_ = x[KindInputStage-16384]
 	_ = x[KindTracking-32768]
-	_ = x[KindAll-65535]
+	_ = x[KindDSP-65536]
+	_ = x[KindAll-131071]
 }
 
-const _Kind_name = "SweepConfigDeviceInfoSerialNumberCalculatorPresetPresetsEndScreenCalibrationCalibrationAvailabilitySnifferConfigRawDataUnhandledProtocolErrorInputStageTrackingAll"
+const _Kind_name = "SweepConfigDeviceInfoSerialNumberCalculatorPresetPresetsEndScreenCalibrationCalibrationAvailabilitySnifferConfigRawDataUnhandledProtocolErrorInputStageTrackingDSPAll"
 
 var _Kind_map = map[Kind]string{
-	1:     _Kind_name[0:5],
-	2:     _Kind_name[5:11],
-	4:     _Kind_name[11:21],
-	8:     _Kind_name[21:33],
-	16:    _Kind_name[33:43],
-	32:    _Kind_name[43:49],
-	64:    _Kind_name[49:59],
-	128:   _Kind_name[59:65],
-	256:   _Kind_name[65:76],
-	512:   _Kind_name[76:99],
-	1024:  _Kind_name[99:112],
-	2048:  _Kind_name[112:119],
-	4096:  _Kind_name[119:128],
-	8192:  _Kind_name[128:141],
-	16384: _Kind_name[141:151],
-	32768: _Kind_name[151:159],
-	65535: _Kind_name[159:162],
+	1:      _Kind_name[0:5],
+	2:      _Kind_name[5:11],
+	4:      _Kind_name[11:21],
+	8:      _Kind_name[21:33],
+	16:     _Kind_name[33:43],
+	32:     _Kind_name[43:49],
+	64:     _Kind_name[49:59],
+	128:    _Kind_name[59:65],
+	256:    _Kind_name[65:76],
+	512:    _Kind_name[76:99],
+	1024:   _Kind_name[99:112],
+	2048:   _Kind_name[112:119],
+	4096:   _Kind_name[119:128],
+	8192:   _Kind_name[128:141],
+	16384:  _Kind_name[141:151],
+	32768:  _Kind_name[151:159],
+	65536:  _Kind_name[159:162],
+	131071: _Kind_name[162:165],
 }
 
 func (i Kind) String() string {
