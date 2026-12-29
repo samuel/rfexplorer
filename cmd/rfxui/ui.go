@@ -824,7 +824,7 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 			if !ui.sniffing {
 				return layout.Dimensions{}
 			}
-			l := material.Caption(th, "The device is in sniffer mode and sends no sweeps. Leave it from the device's menu, or restart it if it's frozen.")
+			l := material.Caption(th, "The device is in sniffer mode and sends no sweeps. Restart it to leave.")
 			l.Color = errorColor
 			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, l.Layout)
 		}),

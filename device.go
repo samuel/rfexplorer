@@ -29,7 +29,7 @@ var (
 	// current mode, WiFi analyzer or sniffer.
 	ErrWrongMode = errors.New("rfx: not possible in the device's current mode")
 
-	errSnifferMode = fmt.Errorf("%w: it is in sniffer mode; leave it from the device's menu, or restart it if it's frozen", ErrWrongMode)
+	errSnifferMode = fmt.Errorf("%w: it is in sniffer mode; restart it to leave", ErrWrongMode)
 	errWifiMode    = fmt.Errorf("%w: it is in WiFi mode", ErrWrongMode)
 )
 

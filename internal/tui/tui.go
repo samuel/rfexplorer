@@ -495,8 +495,7 @@ func (t *tui) draw() {
 	}
 	if t.sniffing {
 		t.put(leftWidth, 1, "The device is in sniffer mode.")
-		t.put(leftWidth, 2, "Leave it from the device's menu, or")
-		t.put(leftWidth, 3, "restart it if it's frozen.")
+		t.put(leftWidth, 2, "Restart it to leave.")
 		return
 	}
 	if t.sweep == nil || len(t.sweep.Samples) == 0 {
