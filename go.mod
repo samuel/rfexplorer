@@ -7,7 +7,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/gdamore/tcell/v3 v3.6.0
 	samuelks.com/bandplan v0.0.0-20261117211252-0dd70b03a140
-	samuelks.com/serial v0.0.0-20261204183731-eac38e749afa
+	samuelks.com/serial v0.1.1
 )
 
 require (
@@ -25,5 +25,5 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	samuelks.com/iokit v0.0.0-20261204164546-35327e6f0e90 // indirect
+	samuelks.com/iokit v0.1.0 // indirect
 )
