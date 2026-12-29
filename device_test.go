@@ -675,9 +675,9 @@ func TestNotApplied(t *testing.T) {
 	if !cfg.ExpansionActive {
 		t.Errorf("returned config %+v is not the device's", cfg)
 	}
-	// A range the device adjusts is returned as reported, without an error.
-	if _, err := dev.SetSweep(testContext(t), SweepRequest{Start: 1 * GHz, Stop: 1500 * MHz, AmpBottom: -120}); err != nil {
-		t.Errorf("SetSweep = %v", err)
+	cfg, err = dev.SetSweep(testContext(t), SweepRequest{Start: 1 * GHz, Stop: 1500 * MHz, AmpBottom: -120})
+	if !errors.Is(err, ErrNotApplied) || cfg.Start != 2400*MHz {
+		t.Errorf("SetSweep = %+v, %v, want the device's config and ErrNotApplied", cfg, err)
 	}
 }
 
@@ -756,6 +756,159 @@ func TestWifiMode(t *testing.T) {
 	}
 	if _, err := dev.SetWifiMode(ctx, 3); err == nil {
 		t.Error("invalid WiFi mode accepted")
+	}
+}
+
+// A board that covers both WiFi bands switches between them without leaving
+// WiFi mode.
+func TestWifiBandSwitch(t *testing.T) {
+	defer func(d time.Duration) { configEchoTimeout = d }(configEchoTimeout)
+	configEchoTimeout = 50 * time.Millisecond
+	const (
+		analyzer = "#C2-F:2400000,0855854,0000,-120,0112,0,000,0240000,6100000,0960000,00510,0000,000\r\n"
+		band24   = "#C2-F:2412100,5000000,0000,-120,0013,0,002,0240000,6100000,0960000,00600,0000,000\r\n"
+		band5    = "#C2-F:5180000,5000000,0000,-120,0013,0,002,0240000,6100000,0960000,00600,0000,000\r\n"
+	)
+	for _, ignore5 := range []bool{false, true} {
+		config := analyzer
+		port := rfxtest.NewDevice(func(cmd []byte) []byte {
+			switch string(cmd) {
+			case "C0":
+				return []byte("#C2-M:014,255,01.34\r\n" + config)
+			case "CW1":
+				config = band24
+				return []byte(config)
+			case "CW2":
+				if ignore5 {
+					return nil
+				}
+				config = band5
+				return []byte(config)
+			}
+			return nil
+		})
+		ctx := testContext(t)
+		dev, err := New(ctx, port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close() //nolint:errcheck // not under test
+		if _, err := dev.SetWifiMode(ctx, Wifi24GHz); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := dev.SetWifiMode(ctx, Wifi5GHz)
+		if ignore5 {
+			if !errors.Is(err, ErrNotApplied) || cfg.Start != 2412100*KHz {
+				t.Errorf("ignored band switch: got %+v, %v, want ErrNotApplied", cfg, err)
+			}
+			continue
+		}
+		if err != nil || cfg.Start != 5180*MHz {
+			t.Errorf("band switch: got %+v, %v", cfg, err)
+		}
+		if cmds := commandStrings(port); !reflect.DeepEqual(cmds[2:], []string{"CW1", "CW2"}) {
+			t.Errorf("sent %q", cmds[2:])
+		}
+	}
+}
+
+func TestWrongModeWifi(t *testing.T) {
+	dev, port := newTestDevice(t, nil)
+	ctx := testContext(t)
+	if _, err := dev.SetWifiMode(ctx, Wifi24GHz); err != nil {
+		t.Fatal(err)
+	}
+	n := len(port.Commands())
+	for name, f := range map[string]func() error{
+		"SetSweep": func() error {
+			_, err := dev.SetSweep(ctx, SweepRequest{Start: 2400 * MHz, Stop: 2500 * MHz, AmpBottom: -120})
+			return err
+		},
+		"SelectModule":   func() error { _, err := dev.SelectModule(ctx, ModuleMain); return err },
+		"SetSweepPoints": func() error { _, err := dev.SetSweepPoints(ctx, 240); return err },
+		"SetCalculator":  func() error { return dev.SetCalculator(ctx, CalculatorMaxHold) },
+	} {
+		if err := f(); !errors.Is(err, ErrWrongMode) {
+			t.Errorf("%s = %v, want ErrWrongMode", name, err)
+		}
+	}
+	if got := len(port.Commands()); got != n {
+		t.Errorf("sent %q", commandStrings(port)[n:])
+	}
+}
+
+func TestSweepApplied(t *testing.T) {
+	config := func(start, span Frequency) SweepConfig {
+		return SweepConfig{Start: start, Step: span / 111, Points: 112}
+	}
+	for _, c := range []struct {
+		name        string
+		cfg         SweepConfig
+		start, stop Frequency
+		want        bool
+	}{
+		{"exact", config(2400*MHz, 100*MHz), 2400 * MHz, 2500 * MHz, true},
+		{"shifted slightly", config(2401*MHz, 100*MHz), 2400 * MHz, 2500 * MHz, true},
+		{"different start", config(2410*MHz, 90*MHz), 2400 * MHz, 2500 * MHz, false},
+		{"different stop", config(2400*MHz, 50*MHz), 2400 * MHz, 2500 * MHz, false},
+		{"widened to the minimum span", config(5800*MHz, 2*MHz), 5800 * MHz, 5800*MHz + 100*KHz, true},
+		{"narrow and elsewhere", config(5700*MHz, 2*MHz), 5800 * MHz, 5800*MHz + 100*KHz, false},
+		{"narrow request, wide config", config(5700*MHz, 200*MHz), 5800 * MHz, 5801 * MHz, false},
+	} {
+		if got := sweepApplied(c.cfg, SweepRequest{Start: c.start, Stop: c.stop}); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A command waiting for another one gives up when its context is done or the
+// device is closed.
+func TestLockRespectsContext(t *testing.T) {
+	port := rfxtest.NewDevice(func(cmd []byte) []byte {
+		if string(cmd) == "C0" {
+			return []byte(testSetup + testConfigExp)
+		}
+		return nil
+	})
+	dev, err := New(testContext(t), port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close() //nolint:errcheck // closed below
+	for name, m := range map[string]ctxMutex{"reqMu": dev.reqMu, "txMu": dev.txMu} {
+		if err := dev.lock(testContext(t), m); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		start := time.Now()
+		if err := dev.SetCalculator(ctx, CalculatorMax); !errors.Is(err, ErrTimeout) {
+			t.Errorf("%s held: got %v, want a timeout", name, err)
+		}
+		cancel()
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s held: gave up after %s", name, d)
+		}
+		m.unlock()
+	}
+
+	if err := dev.lock(testContext(t), dev.reqMu); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 1)
+	go func() {
+		_, err := dev.Resume(context.Background())
+		errs <- err
+	}()
+	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errs:
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("after Close: got %v, want ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting after Close")
 	}
 }
 

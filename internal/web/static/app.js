@@ -126,6 +126,7 @@ function showConfig(c) {
     config.points !== c.points || config.amp_top !== c.amp_top || config.amp_bottom !== c.amp_bottom;
   config = c;
   if (changed) clearTraces();
+  $("sniffing").hidden = !c.sniffing;
   $("f-start").textContent = mhz(c.start);
   $("f-center").textContent = mhz((c.start + c.stop) / 2);
   $("f-stop").textContent = mhz(c.stop);
@@ -159,6 +160,7 @@ function handle(msg) {
       showConfig(msg);
       break;
     case "sweep":
+      $("sniffing").hidden = true;
       if (sweep && (sweep.start !== msg.start || sweep.step !== msg.step ||
           sweep.samples.length !== msg.samples.length)) clearTraces();
       sweep = msg;

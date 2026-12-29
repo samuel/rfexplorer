@@ -80,6 +80,7 @@ type (
 		RBW        int64      `json:"rbw"`
 		Calculator string     `json:"calculator"`
 		Module     string     `json:"module"`
+		Sniffing   bool       `json:"sniffing"` // in sniffer mode, which sends no sweeps
 		Boards     []boardMsg `json:"boards"`
 	}
 	boardMsg struct {
@@ -125,7 +126,7 @@ func newInfoMsg(info rfx.DeviceInfo) infoMsg {
 	}
 }
 
-func newConfigMsg(c rfx.SweepConfig, boards []rfx.Board) configMsg {
+func newConfigMsg(c rfx.SweepConfig, boards []rfx.Board, sniffing bool) configMsg {
 	bm := make([]boardMsg, len(boards))
 	for i, b := range boards {
 		bm[i] = boardMsg{
@@ -148,8 +149,15 @@ func newConfigMsg(c rfx.SweepConfig, boards []rfx.Board) configMsg {
 		RBW:        int64(c.RBW),
 		Calculator: c.Calculator.String(),
 		Module:     c.Module().String(),
+		Sniffing:   sniffing,
 		Boards:     bm,
 	}
+}
+
+// configMsg describes the device's current configuration.
+func (s *Server) configMsg() configMsg {
+	_, sniffing := s.dev.Sniffer()
+	return newConfigMsg(s.dev.Config(), s.dev.Boards(), sniffing)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -163,7 +171,7 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, struct {
 		Info   infoMsg   `json:"info"`
 		Config configMsg `json:"config"`
-	}{newInfoMsg(s.dev.Info()), newConfigMsg(s.dev.Config(), s.dev.Boards())})
+	}{newInfoMsg(s.dev.Info()), s.configMsg()})
 }
 
 func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
@@ -193,7 +201,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	sub := s.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig, Buffer: clientBuffer})
+	sub := s.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig, Buffer: clientBuffer})
 	defer sub.Close()
 
 	// Results of commands are sent by the writer so writes never overlap.
@@ -211,7 +219,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if err := send(newInfoMsg(s.dev.Info())); err != nil {
 		return
 	}
-	if err := send(newConfigMsg(s.dev.Config(), s.dev.Boards())); err != nil {
+	if err := send(s.configMsg()); err != nil {
 		return
 	}
 	for {
@@ -235,7 +243,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			case *rfx.Sweep:
 				v = sweepMsg{Type: "sweep", Start: int64(msg.Start), Step: int64(msg.Step), Samples: msg.Samples}
 			case *rfx.SweepConfig:
-				v = newConfigMsg(*msg, s.dev.Boards())
+				v = newConfigMsg(*msg, s.dev.Boards(), false)
+			case *rfx.SnifferConfig:
+				v = newConfigMsg(s.dev.Config(), s.dev.Boards(), true)
 			default:
 				continue
 			}

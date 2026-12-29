@@ -116,6 +116,8 @@ return dev.Err() // nil if the subscription ended because of Close
 
 - Commands take a context and return the configuration the device reports.
   A wait that runs out returns an error matching `rfx.ErrTimeout`.
+  `rfx.ErrNotApplied` means the device answered but kept its settings, and
+  `rfx.ErrWrongMode` that it ignores the command in WiFi or sniffer mode.
 - `dev.Boards()` lists the installed RF boards with their frequency limits:
   those the device reported once the board has been selected, else the
   model's published limits (`Model.Range`), which leave out licensed ranges.

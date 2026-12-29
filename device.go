@@ -24,6 +24,12 @@ var (
 	// ErrNotApplied is returned when the device answers but did not make the
 	// requested change. The configuration returned with it is the actual one.
 	ErrNotApplied = errors.New("rfx: the device did not apply the change")
+	// ErrWrongMode is returned for operations the device ignores in its
+	// current mode, WiFi analyzer or sniffer.
+	ErrWrongMode = errors.New("rfx: not possible in the device's current mode")
+
+	errSnifferMode = fmt.Errorf("%w: it is in sniffer mode; leave it from the device's menu", ErrWrongMode)
+	errWifiMode    = fmt.Errorf("%w: it is in WiFi mode", ErrWrongMode)
 )
 
 // configEchoTimeout is how long to wait for the device to report a changed
@@ -61,6 +67,11 @@ var DetectBaudRates = []BaudRate{DefaultBaudRate, BaudRate115200}
 // deadline.
 const detectAttemptTimeout = 2 * time.Second
 
+// ctxMutex is a mutex that can be waited for with a context; see Device.lock.
+type ctxMutex chan struct{}
+
+func (m ctxMutex) unlock() { <-m }
+
 // Device is a connection to an RF Explorer. Its methods are safe for
 // concurrent use.
 type Device struct {
@@ -73,9 +84,9 @@ type Device struct {
 	closeErr   error
 
 	// reqMu serializes commands that wait for a response.
-	reqMu sync.Mutex
+	reqMu ctxMutex
 	// txMu serializes writes to the port.
-	txMu sync.Mutex
+	txMu ctxMutex
 	// txReady is signaled when the device may have room for another command.
 	txReady chan struct{}
 
@@ -169,6 +180,8 @@ func New(ctx context.Context, port io.ReadWriteCloser) (*Device, error) {
 		port:       port,
 		closeCh:    make(chan struct{}),
 		readerDone: make(chan struct{}),
+		reqMu:      make(ctxMutex, 1),
+		txMu:       make(ctxMutex, 1),
 		txReady:    make(chan struct{}, 1),
 		info:       DeviceInfo{Main: ModelNone, Expansion: ModelNone},
 		boards: [2]Board{
@@ -197,8 +210,10 @@ func New(ctx context.Context, port io.ReadWriteCloser) (*Device, error) {
 // handshake asks for the configuration and waits for an analyzer or sniffer
 // configuration. A signal generator identifies itself instead.
 func (d *Device) handshake(ctx context.Context) error {
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
 	msg, err := d.request(ctx, []byte("C0"), func(msg Message) bool {
 		switch msg := msg.(type) {
 		case *SweepConfig, *SnifferConfig:
@@ -311,6 +326,20 @@ func (d *Device) pickBoard(start, stop Frequency, ok func(Board) bool) (Board, e
 	return Board{}, &RangeError{Start: start, Stop: stop, Boards: boards}
 }
 
+// modeError returns errSnifferMode if the device is in sniffer mode or, if
+// wifi is true, errWifiMode in WiFi mode.
+func (d *Device) modeError(wifi bool) error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	switch {
+	case d.sniffing:
+		return errSnifferMode
+	case wifi && d.config.Mode == ModeWifiAnalyzer:
+		return errWifiMode
+	}
+	return nil
+}
+
 // useBoard selects b's module if it isn't active. The device ignores module
 // changes in WiFi and sniffer mode, so those are errors. reqMu must be held.
 func (d *Device) useBoard(ctx context.Context, b Board) error {
@@ -323,9 +352,9 @@ func (d *Device) useBoard(ctx context.Context, b Board) error {
 	case active == b.Module:
 		return nil
 	case sniffing:
-		return fmt.Errorf("rfx: the %s board can't be selected in sniffer mode", b.Model)
+		return fmt.Errorf("%w: the %s board can't be selected in sniffer mode", ErrWrongMode, b.Model)
 	case wifi:
-		return fmt.Errorf("rfx: the %s board can't be selected in WiFi mode", b.Model)
+		return fmt.Errorf("%w: the %s board can't be selected in WiFi mode", ErrWrongMode, b.Model)
 	}
 	if _, err := d.selectModuleLocked(ctx, b.Module); err != nil {
 		return fmt.Errorf("rfx: selecting the %s board: %w", b.Model, err)
@@ -405,9 +434,13 @@ type SweepRequest struct {
 
 // SetSweep changes the frequency range and displayed amplitude range and
 // returns the configuration the device reports afterwards, which may differ
-// from the request. It keeps the active board if it can sweep the range and
-// otherwise selects one that can (see BoardFor), which takes a few seconds.
-// A range no board can sweep is a *RangeError.
+// slightly from the request. It keeps the active board if it can sweep the
+// range and otherwise selects one that can (see BoardFor), which takes a few
+// seconds.
+//
+// A range no board can sweep is a *RangeError. ErrNotApplied means the device
+// kept a range that is not close to the request. In WiFi and sniffer mode the
+// device ignores the command, which is an ErrWrongMode.
 func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, error) {
 	// #<Size>C2-F:<Start_Freq>,<End_Freq>,<Amp_Top>,<Amp_Bottom>[,<RBW_KHZ>]
 	// <Start_Freq>, <End_Freq> = 7 ascii digits, decimal kHz
@@ -421,8 +454,13 @@ func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, e
 	}
 	startKHz, stopKHz := int(req.Start/KHz), int(req.Stop/KHz)
 
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(true); err != nil {
+		return SweepConfig{}, err
+	}
 	b, err := d.BoardFor(req.Start, req.Stop)
 	if err != nil {
 		return SweepConfig{}, err
@@ -446,26 +484,52 @@ func (d *Device) SetSweep(ctx context.Context, req SweepRequest) (SweepConfig, e
 	changed := rbw != "" || int(cfg.Start/KHz) != startKHz || stop < stopKHz-1 || stop > stopKHz+1 ||
 		cfg.AmpTop != req.AmpTop || cfg.AmpBottom != req.AmpBottom
 	cmd := fmt.Sprintf("C2-F:%07d,%07d,%04d,%04d%s", startKHz, stopKHz, req.AmpTop, req.AmpBottom, rbw)
-	return d.configCommand(ctx, []byte(cmd), changed, false, func(c *SweepConfig) bool {
+	cfg, err = d.configCommand(ctx, []byte(cmd), changed, false, func(c *SweepConfig) bool {
 		return int(c.Start/KHz) == startKHz
 	})
+	if err == nil && !sweepApplied(cfg, req) {
+		err = ErrNotApplied
+	}
+	return cfg, err
+}
+
+// widestMinSpan is the largest minimum span of any board. The reference
+// client uses 2 MHz for the 2.4G and 6G, and 112 kHz for others.
+const widestMinSpan = 2 * MHz
+
+// sweepApplied reports whether cfg is the requested range, allowing for the
+// adjustments the device makes: rounding to whole steps, small shifts, and
+// widening ranges narrower than its minimum span.
+func sweepApplied(cfg SweepConfig, req SweepRequest) bool {
+	tol := max(2*cfg.Step, (req.Stop-req.Start)/50, 2*KHz)
+	if req.Stop-req.Start < widestMinSpan && cfg.Span() <= widestMinSpan {
+		return cfg.Start <= req.Start+tol && cfg.Stop() >= req.Stop-tol
+	}
+	near := func(a, b Frequency) bool { return max(a-b, b-a) <= tol }
+	return near(cfg.Start, req.Start) && near(cfg.Stop(), req.Stop)
 }
 
 // SelectModule switches between the main and expansion RF boards and returns
-// the configuration of the selected board.
+// the configuration of the selected board. The device can't switch boards in
+// WiFi or sniffer mode, which is an ErrWrongMode.
 func (d *Device) SelectModule(ctx context.Context, m Module) (SweepConfig, error) {
 	if m > ModuleExpansion {
 		return SweepConfig{}, fmt.Errorf("rfx: invalid module %d", m)
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
 	return d.selectModuleLocked(ctx, m)
 }
 
 // selectModuleLocked switches to module m. reqMu must be held.
 func (d *Device) selectModuleLocked(ctx context.Context, m Module) (SweepConfig, error) {
-	cfg := d.Config()
-	return d.configCommand(ctx, []byte{'C', 'M', byte(m)}, cfg.Module() != m, true, func(c *SweepConfig) bool {
+	changed := d.Config().Module() != m
+	if err := d.modeError(changed); err != nil {
+		return SweepConfig{}, err
+	}
+	return d.configCommand(ctx, []byte{'C', 'M', byte(m)}, changed, true, func(c *SweepConfig) bool {
 		return c.Module() == m
 	})
 }
@@ -478,16 +542,23 @@ var wifiBands = map[WifiMode][2]Frequency{
 
 // SetWifiMode enables or disables the WiFi analyzer. Enabling it selects a
 // board that covers the band if the active one doesn't, which can't be done
-// while WiFi mode is already enabled. While it is enabled the device ignores
-// SetSweep and SetCalculator. Leaving WiFi mode does not restore the
-// previous frequency range or calculator mode.
+// while WiFi mode is already enabled. While it is enabled SetSweep and
+// SetCalculator return ErrWrongMode, as does SetWifiMode in sniffer mode.
+// ErrNotApplied reports that the device kept its mode or band. Leaving WiFi
+// mode does not restore the previous frequency range or calculator mode.
 func (d *Device) SetWifiMode(ctx context.Context, mode WifiMode) (SweepConfig, error) {
 	if mode > Wifi5GHz {
 		return SweepConfig{}, fmt.Errorf("rfx: invalid WiFi mode %d", mode)
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
-	if band, ok := wifiBands[mode]; ok {
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(false); err != nil {
+		return SweepConfig{}, err
+	}
+	band, enable := wifiBands[mode]
+	if enable {
 		b, err := d.pickBoard(band[0], band[1], func(b Board) bool { return b.Contains(band[0]) && b.Contains(band[1]) })
 		if err != nil {
 			return SweepConfig{}, err
@@ -496,23 +567,24 @@ func (d *Device) SetWifiMode(ctx context.Context, mode WifiMode) (SweepConfig, e
 			return SweepConfig{}, err
 		}
 	}
-	enabled := d.Config().Mode == ModeWifiAnalyzer
+	match := func(c *SweepConfig) bool {
+		if !enable {
+			return c.Mode != ModeWifiAnalyzer
+		}
+		return c.Mode == ModeWifiAnalyzer && c.Start <= band[1] && c.Stop() >= band[0]
+	}
+	cfg := d.Config()
 	// The mode is an ASCII digit. Firmware 1.34 ignores a zero byte, so the
 	// raw value can't disable the analyzer.
-	return d.configCommand(ctx, []byte{'C', 'W', '0' + byte(mode)}, enabled != (mode != WifiDisabled), true, func(c *SweepConfig) bool {
-		return (c.Mode == ModeWifiAnalyzer) == (mode != WifiDisabled)
-	})
+	return d.configCommand(ctx, []byte{'C', 'W', '0' + byte(mode)}, !match(&cfg), true, match)
 }
 
 // SetSweepPoints changes the number of points in a sweep, from 112 to
 // MaxSweepPoints. It returns ErrUnsupported on models with a fixed
-// resolution.
+// resolution and ErrWrongMode in WiFi and sniffer mode.
 func (d *Device) SetSweepPoints(ctx context.Context, points int) (SweepConfig, error) {
 	if points < 112 || points > MaxSweepPoints {
 		return SweepConfig{}, fmt.Errorf("rfx: sweep points %d out of range [112,%d]", points, MaxSweepPoints)
-	}
-	if !d.SupportsHighRes() {
-		return SweepConfig{}, ErrUnsupported
 	}
 	// CJ takes a count of 16-point blocks up to 4096 points; Cj takes any
 	// count.
@@ -520,8 +592,16 @@ func (d *Device) SetSweepPoints(ctx context.Context, points int) (SweepConfig, e
 	if points <= 4096 && points%16 == 0 {
 		cmd = []byte{'C', 'J', byte((points - 16) / 16)}
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(true); err != nil {
+		return SweepConfig{}, err
+	}
+	if !d.SupportsHighRes() {
+		return SweepConfig{}, ErrUnsupported
+	}
 	cfg := d.Config()
 	return d.configCommand(ctx, cmd, cfg.Points != points, true, func(c *SweepConfig) bool {
 		return c.Points == points
@@ -532,13 +612,19 @@ func (d *Device) SetSweepPoints(ctx context.Context, points int) (SweepConfig, e
 // adds to measured levels to account for external attenuators or
 // amplifiers, and returns the configuration the device reports. The
 // encoding (a signed byte) has not been verified against hardware;
-// ErrNotApplied reports that the device ignored the command.
+// ErrNotApplied reports that the device ignored the command. In sniffer mode
+// it returns ErrWrongMode.
 func (d *Device) SetAmplitudeOffset(ctx context.Context, dB int) (SweepConfig, error) {
 	if dB < -100 || dB > 100 {
 		return SweepConfig{}, fmt.Errorf("rfx: amplitude offset %d dB out of range [-100,100]", dB)
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
+	if err := d.modeError(false); err != nil {
+		return SweepConfig{}, err
+	}
 	cfg := d.Config()
 	return d.configCommand(ctx, []byte{'C', 'O', byte(int8(dB))}, cfg.AmpOffset != dB, true, func(c *SweepConfig) bool {
 		return c.AmpOffset == dB
@@ -566,8 +652,10 @@ func (d *Device) SetInputStage(ctx context.Context, stage InputStage) error {
 	if !d.SupportsInputStage() {
 		return ErrUnsupported
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
 	isStage := func(msg Message) bool { return msg.Kind() == KindInputStage }
 	msg, err := d.echoCommand(ctx, []byte{'a', '0' + byte(stage)}, func(msg Message) bool {
 		c, ok := msg.(*InputStageChange)
@@ -603,10 +691,10 @@ type SnifferRequest struct {
 // It selects a board that covers the frequency if the active one doesn't. On
 // a 6G + WSUB3G with firmware 1.34 it works only with the WSUB3G; with the
 // 6G board active the device ignores it and SetSniffer returns
-// ErrNotApplied. In sniffer mode the device ignores SetSweep and
-// SelectModule, so leave it from the device's menu. After Hold, or after the
-// port was closed and reopened, the device stopped answering commands until
-// it was reset from its menu.
+// ErrNotApplied. In sniffer mode SetSweep, SelectModule and other
+// analyzer commands return ErrWrongMode; leave it from the device's menu.
+// After Hold, or after the port was closed and reopened, the device stopped
+// answering commands until it was reset from its menu.
 func (d *Device) SetSniffer(ctx context.Context, req SnifferRequest) (SnifferConfig, error) {
 	freqKHz := int(req.Frequency / KHz)
 	rbwKHz := int(req.RBW / KHz)
@@ -627,8 +715,10 @@ func (d *Device) SetSniffer(ctx context.Context, req SnifferRequest) (SnifferCon
 	applied := func(c *SnifferConfig) bool {
 		return int(c.Start/KHz) == freqKHz && c.Delay == req.Delay
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SnifferConfig{}, err
+	}
+	defer d.reqMu.unlock()
 	b, err := d.pickBoard(req.Frequency, req.Frequency, func(b Board) bool { return b.Contains(req.Frequency) })
 	if err != nil {
 		return SnifferConfig{}, err
@@ -654,11 +744,13 @@ func (d *Device) SetSniffer(ctx context.Context, req SnifferRequest) (SnifferCon
 }
 
 // Resume asks the device for its configuration, which also restarts sweeps
-// after Hold. In sniffer mode the device reports a SnifferConfig instead, so
-// Resume times out; see Sniffer.
+// after Hold. In sniffer mode the device reports a SnifferConfig instead and
+// Resume returns ErrWrongMode; see Sniffer.
 func (d *Device) Resume(ctx context.Context) (SweepConfig, error) {
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return SweepConfig{}, err
+	}
+	defer d.reqMu.unlock()
 	return d.requestConfig(ctx)
 }
 
@@ -667,13 +759,20 @@ func (d *Device) Hold(ctx context.Context) error {
 	return d.SendRaw(ctx, []byte("CH"))
 }
 
-// SetCalculator changes how the device combines consecutive sweeps.
+// SetCalculator changes how the device combines consecutive sweeps. The
+// device ignores it in WiFi mode, which is an ErrWrongMode.
 func (d *Device) SetCalculator(ctx context.Context, mode CalculatorMode) error {
 	if !mode.valid() {
 		return fmt.Errorf("rfx: invalid calculator mode %d", int(mode))
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
+	// The reference client also sends this command in sniffer mode.
+	if err := d.modeError(true); errors.Is(err, errWifiMode) {
+		return err
+	}
 	_, err := d.request(ctx, []byte{'C', '+', byte(mode)}, func(msg Message) bool {
 		c, ok := msg.(*CalculatorChange)
 		return ok && c.Mode == mode
@@ -684,8 +783,10 @@ func (d *Device) SetCalculator(ctx context.Context, mode CalculatorMode) error {
 // Presets returns the presets stored on the device, including unused slots,
 // which have an empty name.
 func (d *Device) Presets(ctx context.Context) ([]Preset, error) {
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return nil, err
+	}
+	defer d.reqMu.unlock()
 	var presets []Preset
 	_, err := d.request(ctx, []byte("CP\x00"), func(msg Message) bool {
 		switch msg := msg.(type) {
@@ -754,8 +855,10 @@ func (d *Device) checkPresetIndex(index int) error {
 }
 
 func (d *Device) writePreset(ctx context.Context, p *Preset) error {
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return err
+	}
+	defer d.reqMu.unlock()
 	w := d.waiters.add(func(msg Message) bool { return msg.Kind() == KindPresetsEnd })
 	if err := d.write(ctx, encodePreset(p)); err != nil {
 		d.waiters.remove(w)
@@ -767,8 +870,10 @@ func (d *Device) writePreset(ctx context.Context, p *Preset) error {
 
 // Screenshot returns an image of the device's LCD.
 func (d *Device) Screenshot(ctx context.Context) (*ScreenImage, error) {
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return nil, err
+	}
+	defer d.reqMu.unlock()
 	d.mu.RLock()
 	dumping := d.screenDump
 	d.mu.RUnlock()
@@ -824,8 +929,10 @@ func (d *Device) SerialNumber(ctx context.Context) (string, error) {
 	if sn := d.Info().Serial; sn != "" {
 		return sn, nil
 	}
-	d.reqMu.Lock()
-	defer d.reqMu.Unlock()
+	if err := d.lock(ctx, d.reqMu); err != nil {
+		return "", err
+	}
+	defer d.reqMu.unlock()
 	msg, err := d.request(ctx, []byte("Cn"), func(msg Message) bool { return msg.Kind() == KindSerialNumber })
 	if err != nil {
 		return "", err
@@ -927,13 +1034,20 @@ func (d *Device) echoCommand(ctx context.Context, cmd []byte, echo, report func(
 	return d.request(ctx, []byte("C0"), report)
 }
 
-// requestConfig asks the device for its configuration. reqMu must be held.
+// requestConfig asks the device for its configuration. In sniffer mode it
+// returns ErrWrongMode. reqMu must be held.
 func (d *Device) requestConfig(ctx context.Context) (SweepConfig, error) {
-	msg, err := d.request(ctx, []byte("C0"), func(msg Message) bool { return msg.Kind() == KindConfig })
+	msg, err := d.request(ctx, []byte("C0"), func(msg Message) bool {
+		return msg.Kind()&(KindConfig|KindSnifferConfig) != 0
+	})
 	if err != nil {
 		return SweepConfig{}, err
 	}
-	return *msg.(*SweepConfig), nil
+	cfg, ok := msg.(*SweepConfig)
+	if !ok {
+		return SweepConfig{}, errSnifferMode
+	}
+	return *cfg, nil
 }
 
 // request sends cmd and waits for the message accepted by match. reqMu must
@@ -976,9 +1090,27 @@ func (d *Device) closedError() error {
 	return ErrClosed
 }
 
+// lock acquires m, giving up when ctx is done or the device is closed.
+// Release it with m.unlock.
+func (d *Device) lock(ctx context.Context, m ctxMutex) error {
+	if ctx.Err() != nil {
+		return ctxError(ctx)
+	}
+	select {
+	case m <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctxError(ctx)
+	case <-d.closeCh:
+		return d.closedError()
+	}
+}
+
 func (d *Device) write(ctx context.Context, b []byte) error {
-	d.txMu.Lock()
-	defer d.txMu.Unlock()
+	if err := d.lock(ctx, d.txMu); err != nil {
+		return err
+	}
+	defer d.txMu.unlock()
 	// Wait for room in the device's receive buffer.
 	for {
 		d.flowMu.Lock()
@@ -1074,11 +1206,13 @@ func (d *Device) updateState(msg Message) {
 		case d.txReady <- struct{}{}:
 		default:
 		}
-		d.mu.RLock()
+		d.mu.Lock()
 		msg.Time = now
 		msg.Start = d.config.Start
 		msg.Step = d.config.Step
-		d.mu.RUnlock()
+		// The device doesn't sweep in sniffer mode.
+		d.sniffing = false
+		d.mu.Unlock()
 	case *SweepConfig:
 		d.mu.Lock()
 		d.config = *msg

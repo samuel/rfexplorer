@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -128,4 +129,19 @@ func TestDrawTooSmallDoesNotPanic(t *testing.T) {
 	tt.draw()
 	tt.wifi = true
 	tt.draw()
+}
+
+func TestDrawSnifferMode(t *testing.T) {
+	tt := newTestTUI(t, 80, 24)
+	tt.logger = slog.New(slog.DiscardHandler)
+	tt.handleMessage(&rfx.SnifferConfig{})
+	tt.draw()
+	if !strings.Contains(tt.row(1), "sniffer mode") {
+		t.Errorf("no sniffer mode notice: %q", tt.row(1))
+	}
+	tt.handleMessage(&rfx.Sweep{Start: 2400 * rfx.MHz, Step: rfx.MHz, Samples: make([]float32, 112)})
+	tt.draw()
+	if strings.Contains(tt.row(1), "sniffer mode") {
+		t.Error("sniffer mode notice shown while sweeping")
+	}
 }

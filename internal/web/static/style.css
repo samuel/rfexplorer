@@ -61,6 +61,7 @@ canvas {
   font-variant-numeric: tabular-nums;
 }
 
+#sniffing { margin: 4px 0; color: var(--error); }
 #status.error { color: var(--error); }
 
 aside {

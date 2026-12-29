@@ -134,7 +134,7 @@ func TestWifiModeBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 	n = len(port.Commands())
-	if _, err := dev.SetWifiMode(ctx, Wifi5GHz); err == nil || !strings.Contains(err.Error(), "WiFi mode") {
+	if _, err := dev.SetWifiMode(ctx, Wifi5GHz); !errors.Is(err, ErrWrongMode) || !strings.Contains(err.Error(), "WiFi mode") {
 		t.Errorf("SetWifiMode in WiFi mode = %v", err)
 	}
 	if got := len(port.Commands()); got != n {
@@ -158,8 +158,8 @@ func TestSnifferBoard(t *testing.T) {
 		t.Errorf("active model %s while sniffing", got)
 	}
 	// The 6G can't be selected in sniffer mode.
-	if _, err := dev.SetSniffer(ctx, SnifferRequest{Frequency: 5800 * MHz, RBW: 225 * KHz, ThresholdDBm: -50, Delay: 266}); err == nil {
-		t.Error("board switched in sniffer mode")
+	if _, err := dev.SetSniffer(ctx, SnifferRequest{Frequency: 5800 * MHz, RBW: 225 * KHz, ThresholdDBm: -50, Delay: 266}); !errors.Is(err, ErrWrongMode) {
+		t.Errorf("switching boards in sniffer mode = %v, want ErrWrongMode", err)
 	}
 }
 

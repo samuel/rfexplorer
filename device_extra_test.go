@@ -133,6 +133,45 @@ func TestSniffer(t *testing.T) {
 	}
 }
 
+func TestWrongModeSniffer(t *testing.T) {
+	a := &sniffingAnalyzer{}
+	dev, port := newSniffingDevice(t, a)
+	ctx := testContext(t)
+	if _, err := dev.SetSniffer(ctx, SnifferRequest{Frequency: 315 * MHz, RBW: 225 * KHz, ThresholdDBm: -50, Delay: 266}); err != nil {
+		t.Fatal(err)
+	}
+	n := len(port.Commands())
+	for name, f := range map[string]func() (SweepConfig, error){
+		"SetSweep": func() (SweepConfig, error) {
+			return dev.SetSweep(ctx, SweepRequest{Start: 2400 * MHz, Stop: 2500 * MHz, AmpBottom: -120})
+		},
+		"SelectModule":       func() (SweepConfig, error) { return dev.SelectModule(ctx, ModuleExpansion) },
+		"SetWifiMode":        func() (SweepConfig, error) { return dev.SetWifiMode(ctx, Wifi24GHz) },
+		"SetSweepPoints":     func() (SweepConfig, error) { return dev.SetSweepPoints(ctx, 240) },
+		"SetAmplitudeOffset": func() (SweepConfig, error) { return dev.SetAmplitudeOffset(ctx, 10) },
+	} {
+		if _, err := f(); !errors.Is(err, ErrWrongMode) {
+			t.Errorf("%s = %v, want ErrWrongMode", name, err)
+		}
+	}
+	if got := len(port.Commands()); got != n {
+		t.Errorf("sent %q", commandStrings(port)[n:])
+	}
+	// Resume asks the device, whose answer shows the mode.
+	if _, err := dev.Resume(ctx); !errors.Is(err, ErrWrongMode) {
+		t.Errorf("Resume = %v, want ErrWrongMode", err)
+	}
+
+	// Sweeps show that the device has left sniffer mode.
+	sub := dev.Subscribe(SubscribeOptions{Kinds: KindSweep})
+	defer sub.Close()
+	port.Send(cat("$S", 1, 100, crlf))
+	collect(t, sub, func(Message) bool { return true })
+	if _, err := dev.SetSweep(ctx, SweepRequest{Start: 2400 * MHz, Stop: 2450 * MHz, AmpBottom: -120}); err != nil {
+		t.Errorf("SetSweep after leaving sniffer mode = %v", err)
+	}
+}
+
 func TestGeneratorUnsupported(t *testing.T) {
 	port := rfxtest.NewDevice(func(cmd []byte) []byte {
 		if string(cmd) == "C0" {

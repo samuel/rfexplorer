@@ -121,6 +121,7 @@ type UI struct {
 	statusErr bool
 
 	config               rfx.SweepConfig
+	sniffing             bool
 	centerFrequencyInput *widget.Editor
 	frequencySpanInput   *widget.Editor
 	presets              []rfx.Preset
@@ -167,7 +168,7 @@ func NewUI(dev *rfx.Device, logger *slog.Logger) *UI {
 		presetEditor:         newPresetEditor(maxPresets),
 		centerFrequencyInput: &widget.Editor{SingleLine: true, Submit: true},
 		frequencySpanInput:   &widget.Editor{SingleLine: true, Submit: true},
-		presetList:           &widget.List{List: layout.List{Axis: layout.Vertical}},
+		presetList:           &widget.List{Axis: layout.Vertical},
 		uiConfig:             &UIConfig{},
 		leftBg:               color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0xff},
 		leftFg:               color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff},
@@ -279,11 +280,15 @@ func (ui *UI) receive(sub *rfx.Subscription) {
 func (ui *UI) handleMessage(msg rfx.Message) {
 	switch msg := msg.(type) {
 	case *rfx.Sweep:
+		ui.sniffing = false
 		ui.Waterfall.Update(msg)
 		ui.Spectrum.Update(msg)
 		ui.ChannelOverview.Update(msg)
 	case *rfx.SweepConfig:
+		ui.sniffing = false
 		ui.setConfig(*msg)
+	case *rfx.SnifferConfig:
+		ui.sniffing = true
 	}
 }
 
@@ -379,12 +384,13 @@ func (ui *UI) Run(w *app.Window) error {
 	ui.window = w
 	defer close(ui.stop)
 
-	sub := ui.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig})
+	sub := ui.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig})
 	defer sub.Close()
 	go ui.receive(sub)
 	go ui.runCommands()
 
 	ui.setConfig(ui.dev.Config())
+	_, ui.sniffing = ui.dev.Sniffer()
 	ui.refreshPresets(nil)
 
 	var ops op.Ops
@@ -663,6 +669,14 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 				return ui.presetEditor.Layout(gtx, th)
 			}
 			return ui.layoutPresetList(gtx, th)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if !ui.sniffing {
+				return layout.Dimensions{}
+			}
+			l := material.Caption(th, "The device is in sniffer mode and sends no sweeps. Leave it from the device's menu.")
+			l.Color = errorColor
+			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, l.Layout)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if ui.status == "" {

@@ -85,6 +85,15 @@ func TestStream(t *testing.T) {
 		t.Fatalf("sweep message %v", m)
 	}
 
+	port.Send([]byte("#C4-F:0315060,1,006,00266,0,00225,100,\r\n"))
+	if m := next(); m["type"] != "config" || m["sniffing"] != true {
+		t.Fatalf("sniffer mode message %v", m)
+	}
+	port.Send([]byte(testConfig))
+	if m := next(); m["type"] != "config" || m["sniffing"] != false {
+		t.Fatalf("analyzer mode message %v", m)
+	}
+
 	if err := wsjson.Write(ctx, conn, map[string]any{"cmd": "calculator", "mode": "MaxHold"}); err != nil {
 		t.Fatal(err)
 	}

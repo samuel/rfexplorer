@@ -79,6 +79,7 @@ type tui struct {
 	results chan error
 
 	config     rfx.SweepConfig
+	sniffing   bool
 	boards     []rfx.Board
 	sweep      *rfx.Sweep
 	lcd        *rfx.ScreenImage
@@ -122,12 +123,14 @@ func Run(ctx context.Context, dev *rfx.Device, opts Options) (err error) {
 	screen.SetStyle(styleNormal)
 	screen.HideCursor()
 
+	_, sniffing := dev.Sniffer()
 	t := &tui{
 		dev:          dev,
 		screen:       screen,
 		logger:       logger,
 		results:      make(chan error, 8),
 		config:       dev.Config(),
+		sniffing:     sniffing,
 		boards:       dev.Boards(),
 		lcdEnabled:   true,
 		wifiChannels: channelsOf(bandplan.Builtin(bandplan.NameWiFi24)),
@@ -178,9 +181,14 @@ func (t *tui) handleMessage(msg rfx.Message) {
 	case *rfx.SweepConfig:
 		t.logger.Info("config", "config", fmt.Sprintf("%+v", *msg))
 		t.config = *msg
+		t.sniffing = false
 		t.boards = t.dev.Boards()
 		t.maxHold.Reset()
+	case *rfx.SnifferConfig:
+		t.logger.Info("sniffer config", "config", fmt.Sprintf("%+v", *msg))
+		t.sniffing = true
 	case *rfx.Sweep:
+		t.sniffing = false
 		t.sweep = msg
 		t.maxHold.Add(msg)
 	case *rfx.ScreenImage:
@@ -292,6 +300,11 @@ func (t *tui) draw() {
 			style = styleError
 		}
 		t.screen.PutStrStyled(leftWidth, 0, t.status, style)
+	}
+	if t.sniffing {
+		t.put(leftWidth, 1, "The device is in sniffer mode.")
+		t.put(leftWidth, 2, "Leave it from the device's menu.")
+		return
 	}
 	if t.sweep == nil || len(t.sweep.Samples) == 0 {
 		t.put(leftWidth, 1, "Waiting for sweeps...")
