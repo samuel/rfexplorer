@@ -666,10 +666,9 @@ func (d *Device) setFrameLimits(f *framer) {
 
 // SetAmplitudeOffset sets the offset in dB, from -100 to 100, that the device
 // adds to measured levels to account for external attenuators or
-// amplifiers, and returns the configuration the device reports. The
-// encoding (a signed byte) has not been verified against hardware;
-// ErrNotApplied reports that the device ignored the command. In sniffer mode
-// it returns ErrWrongMode.
+// amplifiers, and returns the configuration the device reports. ErrNotApplied
+// reports that the device ignored the command. In sniffer mode it returns
+// ErrWrongMode.
 func (d *Device) SetAmplitudeOffset(ctx context.Context, dB int) (SweepConfig, error) {
 	if dB < -100 || dB > 100 {
 		return SweepConfig{}, fmt.Errorf("rfx: amplitude offset %d dB out of range [-100,100]", dB)

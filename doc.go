@@ -22,6 +22,12 @@
 // [Device.SelectModule], return the configuration the device reports
 // afterwards. A wait that runs out returns an error matching [ErrTimeout].
 //
+// # Lost connections
+//
+// When reading from the device fails, for example because it was unplugged,
+// subscriptions end, [Device.Done] is closed and [Device.Err] returns the
+// reason. Close the Device and open a new one to reconnect.
+//
 // # Boards
 //
 // A device has a main RF board and may have an expansion board.
@@ -30,6 +36,13 @@
 // limits. [Device.SetSweep] keeps the active board when it can sweep the
 // requested range and otherwise selects one that can; a range no board can
 // sweep is a [*RangeError].
+//
+// # Sniffer mode
+//
+// [Device.SetSniffer] switches the device to sniffer mode, in which it sends
+// captures as [RawData] messages instead of sweeps. Commands the device
+// ignores in this mode return [ErrWrongMode]. No command to leave it is
+// known: return to the analyzer from the device's menu.
 //
 // # Messages
 //
@@ -54,6 +67,6 @@
 // about one sweep period each.
 //
 // The library has been exercised against a 6G unit with a WSUB3G expansion
-// board on firmware 1.34. Signal generator and sniffer modes are decoded but
-// not otherwise supported.
+// board on firmware 1.34, where sniffer mode works only with the WSUB3G
+// selected. Signal generators are rejected with [ErrUnsupported].
 package rfx

@@ -147,6 +147,8 @@ return dev.Err() // nil if the subscription ended because of Close
   uses the library without hardware, and package `record` replays captured
   sessions.
 - `rfx.Open(ctx, "")` finds the device by its USB bridge.
+- `dev.Done()` is closed when the connection is lost, and `dev.Err()` returns
+  the reason. To reconnect, close the device and open a new one.
 
 Custom band sets
 ----------------
@@ -182,8 +184,8 @@ high-resolution sweeps (`$s` and `$z` frames) in particular have not been
 verified on hardware. Sniffer mode is experimental (see above). Signal
 generators are detected and rejected with `rfx.ErrUnsupported`.
 
-`SetInputStage` and `SetDSP` follow the reference client but have not been
-verified on hardware; `SetAmplitudeOffset` has.
+`SetInputStage`, `SetDSP`, `Shutdown` and the bit order of `RawData` have not
+been verified on hardware.
 
 To check a device after protocol changes, run the smoke test, which changes
 the frequency range and calculator and restores them:
