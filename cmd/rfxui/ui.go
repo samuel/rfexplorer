@@ -377,8 +377,8 @@ func (ui *UI) setSweep(start, stop rfx.Frequency) {
 }
 
 // Run handles window events and renders the application until the window
-// is closed.
-func (ui *UI) Run(w *app.Window) error {
+// is closed or ctx is done.
+func (ui *UI) Run(ctx context.Context, w *app.Window) error {
 	ui.window = w
 	defer close(ui.stop)
 
@@ -392,9 +392,22 @@ func (ui *UI) Run(w *app.Window) error {
 	ui.refreshPresets(nil)
 
 	var ops op.Ops
+	var shown bool
 	for {
 		switch e := w.Event().(type) {
 		case app.FrameEvent:
+			if !shown {
+				// The window can't be closed from another goroutine before
+				// it exists.
+				shown = true
+				go func() {
+					select {
+					case <-ctx.Done():
+						w.Perform(system.ActionClose)
+					case <-ui.stop:
+					}
+				}()
+			}
 			ui.drainUpdates()
 			gtx := app.NewContext(&ops, e)
 			ui.Layout(gtx)

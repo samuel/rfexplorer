@@ -266,6 +266,12 @@ func (d *Device) Err() error {
 	return d.err
 }
 
+// Done returns a channel that is closed when reading from the device stops:
+// after Close, or when the connection is lost; see Err.
+func (d *Device) Done() <-chan struct{} {
+	return d.readerDone
+}
+
 // Info returns what is known about the device.
 func (d *Device) Info() DeviceInfo {
 	d.mu.RLock()

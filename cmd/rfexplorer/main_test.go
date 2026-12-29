@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,6 +122,8 @@ func TestPresetFiles(t *testing.T) {
 		"duplicate slot": `[{"index":1,"name":"a","start":"1MHz","stop":"2MHz","amp_bottom":-100,"iterations":1},
 			{"index":1,"name":"b","start":"1MHz","stop":"2MHz","amp_bottom":-100,"iterations":1}]`,
 		"invalid preset": `[{"index":1,"name":"","start":"1MHz","stop":"2MHz","amp_bottom":-100,"iterations":1}]`,
+		"unknown field":  `[{"index":1,"name":"a","start":"1MHz","stop":"2MHz","amp_bottom":-100,"iterations":1,"mainbord":true}]`,
+		"trailing data":  `[] []`,
 		"bad mode":       `[{"index":1,"name":"a","calculator":"Fast"}]`,
 	} {
 		p := filepath.Join(dir, "bad.json")
@@ -195,5 +202,69 @@ func TestCaptureFormats(t *testing.T) {
 		if got := captureFormats[format](raw); got != want {
 			t.Errorf("%s: got %q, want %q", format, got, want)
 		}
+	}
+}
+
+func newDevice(t *testing.T) (*rfx.Device, *rfxtest.Device) {
+	t.Helper()
+	port := rfxtest.NewDevice(func(cmd []byte) []byte {
+		if string(cmd) == "C0" {
+			return []byte(testSetup + testConfig)
+		}
+		return nil
+	})
+	dev, err := rfx.New(testContext(t), port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dev.Close() }) //nolint:errcheck // test cleanup
+	return dev, port
+}
+
+func TestServe(t *testing.T) {
+	dev, port := newDevice(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serve(testContext(t), dev, ln, slog.New(slog.DiscardHandler)) }()
+
+	for host, want := range map[string]int{"": http.StatusOK, "example.com": http.StatusForbidden} {
+		req, err := http.NewRequestWithContext(testContext(t), http.MethodGet, "http://"+ln.Addr().String()+"/api/state", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close() // only the status matters
+		if res.StatusCode != want {
+			t.Errorf("Host %q: status %d, want %d", host, res.StatusCode, want)
+		}
+	}
+
+	errUnplugged := errors.New("unplugged")
+	port.Fail(errUnplugged)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errUnplugged) {
+			t.Errorf("serve = %v, want the read error", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("still serving after the device was lost")
+	}
+}
+
+func TestPrintCapturesReportsLostDevice(t *testing.T) {
+	dev, port := newDevice(t)
+	sub := dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindRawData})
+	defer sub.Close()
+	errUnplugged := errors.New("unplugged")
+	port.Fail(errUnplugged)
+	if err := printCaptures(testContext(t), dev, sub, 0, captureFormats["hex"], io.Discard); !errors.Is(err, errUnplugged) {
+		t.Errorf("got %v, want the read error", err)
 	}
 }

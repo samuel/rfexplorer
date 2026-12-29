@@ -39,7 +39,8 @@ device, so prefer giving the rate.
 `-record file` saves the serial traffic of a session and `-replay file`
 plays it back in a loop instead of using a device, which is handy for
 working on the frontends without hardware. A replayed device doesn't answer
-commands.
+commands. A recording that couldn't be written completely, for example
+because the disk is full, is reported on exit.
 
 Neither tool changes the device's settings on startup. `rfxui` can do so on
 request: `-maxhold` switches the calculator to max hold and
@@ -61,7 +62,8 @@ not open. Device errors are shown at the bottom of the sidebar.
 `serve` listens on `localhost:8080` by default (`-addr` changes it). The page
 shows the spectrum, max hold and waterfall, and can change the frequency
 range and calculator mode and apply presets, so only listen on other
-addresses on a trusted network.
+addresses on a trusted network. On a loopback address it only answers
+requests for `localhost` or a loopback IP. It exits when the device is lost.
 
 `presets` numbers slots from 1 as the device does. Exported JSON uses the
 library's `rfx.Preset` form, where `index` is the slot minus 1:

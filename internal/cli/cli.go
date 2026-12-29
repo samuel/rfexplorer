@@ -24,6 +24,8 @@ type Connection struct {
 	Record string
 	// Replay, if set, is a recording to play back instead of a device.
 	Replay string
+
+	recorder *record.Recorder
 }
 
 // Register adds the connection flags to fs.
@@ -52,7 +54,12 @@ func (c *Connection) Open(ctx context.Context, timeout time.Duration) (*rfx.Devi
 	if c.Record != "" {
 		opts = append(opts, rfx.WithPortWrapper(func(port io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 			// Each baud rate attempt starts the file over.
-			return record.Create(c.Record, port)
+			rec, err := record.Create(c.Record, port)
+			if err != nil {
+				return nil, err
+			}
+			c.recorder = rec
+			return rec, nil
 		}))
 	}
 	dev, err := rfx.Open(ctx, c.Dev, opts...)
@@ -67,4 +74,16 @@ func (c *Connection) Open(ctx context.Context, timeout time.Duration) (*rfx.Devi
 		return nil, fmt.Errorf("connecting to %s: %w", name, err)
 	}
 	return dev, nil
+}
+
+// Close closes dev, which Open returned. If the recording made with -record is
+// incomplete, it adds that to err. Defer it with the function's named result.
+func (c *Connection) Close(dev *rfx.Device, err *error) {
+	_ = dev.Close() // a port that fails to close doesn't matter anymore
+	if c.recorder == nil {
+		return
+	}
+	if rerr := c.recorder.Err(); rerr != nil {
+		*err = errors.Join(*err, fmt.Errorf("recording to %s: %w", c.Record, rerr))
+	}
 }

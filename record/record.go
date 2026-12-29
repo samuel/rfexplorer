@@ -135,7 +135,8 @@ type Record struct {
 	Data []byte
 }
 
-// ReadAll parses a recording.
+// ReadAll parses a recording. A record cut off at the end, as left by a
+// program that was killed, is dropped.
 func ReadAll(r io.Reader) ([]Record, error) {
 	br := bufio.NewReader(r)
 	hdr := make([]byte, len(header))
@@ -154,28 +155,48 @@ func ReadAll(r io.Reader) ([]Record, error) {
 		if dir != FromDevice && dir != ToDevice {
 			return nil, fmt.Errorf("record: invalid direction %q at record %d", dir, len(recs))
 		}
-		at, err := binary.ReadUvarint(br)
+		rec, err := readRecord(br, dir)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return recs, nil
+		}
 		if err != nil {
-			return nil, fmt.Errorf("record: truncated record %d: %w", len(recs), err)
+			return nil, fmt.Errorf("record: record %d: %w", len(recs), err)
 		}
-		n, err := binary.ReadUvarint(br)
-		if err != nil || n > 1<<24 {
-			return nil, fmt.Errorf("record: invalid length in record %d", len(recs))
-		}
-		data := make([]byte, n)
-		if _, err := io.ReadFull(br, data); err != nil {
-			return nil, fmt.Errorf("record: truncated record %d: %w", len(recs), err)
-		}
-		recs = append(recs, Record{Dir: dir, At: time.Duration(at), Data: data})
+		recs = append(recs, rec)
 	}
 }
+
+// readRecord reads the rest of a record after its direction.
+func readRecord(br *bufio.Reader, dir byte) (Record, error) {
+	at, err := binary.ReadUvarint(br)
+	if err != nil {
+		return Record{}, err
+	}
+	n, err := binary.ReadUvarint(br)
+	if err != nil {
+		return Record{}, err
+	}
+	if n > 1<<24 {
+		return Record{}, fmt.Errorf("invalid length %d", n)
+	}
+	data := make([]byte, n)
+	if _, err := io.ReadFull(br, data); err != nil {
+		return Record{}, err
+	}
+	return Record{Dir: dir, At: time.Duration(at), Data: data}, nil
+}
+
+// minLoopPeriod is the shortest time a timed loop takes, so that a recording
+// made in an instant doesn't play back as fast as it can be read.
+const minLoopPeriod = 100 * time.Millisecond
 
 // PlayerOptions configures a Player.
 type PlayerOptions struct {
 	// Speed scales the recorded timing: 1 plays in real time, 2 twice as
 	// fast. Zero plays without delays.
 	Speed float64
-	// Loop restarts the recording at its end instead of reporting io.EOF.
+	// Loop restarts the recording at its end instead of reporting io.EOF. A
+	// loop takes at least 100 ms unless Speed is zero.
 	Loop bool
 }
 
@@ -232,6 +253,9 @@ func (p *Player) Read(b []byte) (int, error) {
 			if !p.opts.Loop {
 				return 0, io.EOF
 			}
+			if p.opts.Speed > 0 && !p.wait(p.start.Add(minLoopPeriod)) {
+				return 0, io.ErrClosedPipe
+			}
 			p.next = 0
 			p.start = time.Time{}
 		}
@@ -241,15 +265,8 @@ func (p *Player) Read(b []byte) (int, error) {
 			p.offset = c.At
 		}
 		if p.opts.Speed > 0 {
-			due := p.start.Add(time.Duration(float64(c.At-p.offset) / p.opts.Speed))
-			if d := time.Until(due); d > 0 {
-				t := time.NewTimer(d)
-				select {
-				case <-t.C:
-				case <-p.closeCh:
-					t.Stop()
-					return 0, io.ErrClosedPipe
-				}
+			if !p.wait(p.start.Add(time.Duration(float64(c.At-p.offset) / p.opts.Speed))) {
+				return 0, io.ErrClosedPipe
 			}
 		}
 		select {
@@ -263,6 +280,22 @@ func (p *Player) Read(b []byte) (int, error) {
 	n := copy(b, p.pending)
 	p.pending = p.pending[n:]
 	return n, nil
+}
+
+// wait sleeps until due. It returns false if the player is closed first.
+func (p *Player) wait(due time.Time) bool {
+	d := time.Until(due)
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-p.closeCh:
+		return false
+	}
 }
 
 // Write discards commands.

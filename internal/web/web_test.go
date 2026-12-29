@@ -154,3 +154,28 @@ func TestAPI(t *testing.T) {
 		t.Fatal("script not served")
 	}
 }
+
+func TestLocalOnly(t *testing.T) {
+	h := LocalOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	for host, want := range map[string]int{
+		"localhost:8080":        http.StatusOK,
+		"LOCALHOST":             http.StatusOK,
+		"127.0.0.1:8080":        http.StatusOK,
+		"127.0.0.1":             http.StatusOK,
+		"[::1]:8080":            http.StatusOK,
+		"[::1]":                 http.StatusOK,
+		"example.com:8080":      http.StatusForbidden,
+		"localhost.example.com": http.StatusForbidden,
+		"127.0.0.1.example.com": http.StatusForbidden,
+		"192.168.1.10:8080":     http.StatusForbidden,
+		"":                      http.StatusForbidden,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("Host %q: status %d, want %d", host, w.Code, want)
+		}
+	}
+}

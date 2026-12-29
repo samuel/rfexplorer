@@ -109,7 +109,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 }
 
-func runTUI(ctx context.Context, conn *cli.Connection, logPath string) error {
+func runTUI(ctx context.Context, conn *cli.Connection, logPath string) (err error) {
 	var logger *slog.Logger
 	if logPath != "" {
 		f, err := os.Create(logPath)
@@ -123,16 +123,16 @@ func runTUI(ctx context.Context, conn *cli.Connection, logPath string) error {
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 	return tui.Run(ctx, dev, tui.Options{Logger: logger})
 }
 
-func runInfo(ctx context.Context, conn *cli.Connection, w io.Writer) error {
+func runInfo(ctx context.Context, conn *cli.Connection, w io.Writer) (err error) {
 	dev, err := conn.Open(ctx, connectTimeout)
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -174,12 +174,12 @@ func runInfo(ctx context.Context, conn *cli.Connection, w io.Writer) error {
 	return err
 }
 
-func runScreenshot(ctx context.Context, conn *cli.Connection, path string) error {
+func runScreenshot(ctx context.Context, conn *cli.Connection, path string) (err error) {
 	dev, err := conn.Open(ctx, connectTimeout)
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -198,32 +198,44 @@ func runScreenshot(ctx context.Context, conn *cli.Connection, path string) error
 	return f.Close()
 }
 
-func runServe(ctx context.Context, conn *cli.Connection, addr string) error {
+func runServe(ctx context.Context, conn *cli.Connection, addr string) (err error) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	dev, err := conn.Open(ctx, connectTimeout)
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	return serve(ctx, dev, ln, logger)
+}
+
+// serve runs the web display on ln until ctx is done or the device is lost.
+func serve(ctx context.Context, dev *rfx.Device, ln net.Listener, logger *slog.Logger) error {
+	var handler http.Handler = web.New(dev, logger)
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+		handler = web.LocalOnly(handler)
+	}
 	srv := &http.Server{
-		Handler:           web.New(dev, logger),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	logger.Info("serving", "url", "http://"+ln.Addr().String())
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
+	var lost error
 	select {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
+	case <-dev.Done():
+		lost = fmt.Errorf("connection lost: %w", dev.Err())
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	return errors.Join(lost, srv.Shutdown(shutdownCtx))
 }

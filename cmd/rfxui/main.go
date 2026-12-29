@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"gioui.org/app"
@@ -26,9 +28,12 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// A second signal ends the program even if closing hangs.
+	context.AfterFunc(ctx, stop)
 	go func() {
 		code := 0
-		if err := run(logger, &conn, *flagMaxHold, *flagModule); err != nil {
+		if err := run(ctx, logger, &conn, *flagMaxHold, *flagModule); err != nil {
 			fmt.Fprintln(os.Stderr, "rfxui:", err)
 			code = 1
 		}
@@ -37,7 +42,7 @@ func main() {
 	app.Main()
 }
 
-func run(logger *slog.Logger, conn *cli.Connection, maxHold bool, module string) error {
+func run(ctx context.Context, logger *slog.Logger, conn *cli.Connection, maxHold bool, module string) (err error) {
 	var startModule *rfx.Module
 	switch module {
 	case "":
@@ -51,22 +56,22 @@ func run(logger *slog.Logger, conn *cli.Connection, maxHold bool, module string)
 		return fmt.Errorf("invalid -module %q: want main or expansion", module)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	setupCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	dev, err := conn.Open(ctx, connectTimeout)
+	dev, err := conn.Open(setupCtx, connectTimeout)
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 
 	// The device is only changed when asked to.
 	if maxHold {
-		if err := dev.SetCalculator(ctx, rfx.CalculatorMaxHold); err != nil {
+		if err := dev.SetCalculator(setupCtx, rfx.CalculatorMaxHold); err != nil {
 			return fmt.Errorf("setting max hold: %w", err)
 		}
 	}
 	if startModule != nil {
-		if _, err := dev.SelectModule(ctx, *startModule); err != nil {
+		if _, err := dev.SelectModule(setupCtx, *startModule); err != nil {
 			return fmt.Errorf("selecting %s board: %w", module, err)
 		}
 	}
@@ -76,5 +81,5 @@ func run(logger *slog.Logger, conn *cli.Connection, maxHold bool, module string)
 	w := new(app.Window)
 	w.Option(app.Title("RF-Explorer"))
 	w.Option(app.Size(unit.Dp(1200), unit.Dp(1024)))
-	return ui.Run(w)
+	return ui.Run(ctx, w)
 }

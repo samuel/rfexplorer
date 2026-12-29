@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -127,12 +128,12 @@ func runPresets(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, arg
 }
 
 // withPresets connects and runs f with a timeout long enough for every slot.
-func withPresets(ctx context.Context, conn *cli.Connection, f func(context.Context, *rfx.Device) error) error {
+func withPresets(ctx context.Context, conn *cli.Connection, f func(context.Context, *rfx.Device) error) (err error) {
 	dev, err := conn.Open(ctx, connectTimeout)
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	return f(ctx, dev)
@@ -177,8 +178,14 @@ func readPresets(path string) ([]rfx.Preset, error) {
 		return nil, err
 	}
 	var presets []rfx.Preset
-	if err := json.Unmarshal(data, &presets); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	// A misspelled field would otherwise silently get its zero value.
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&presets); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parsing %s: unexpected data after the presets", path)
 	}
 	seen := map[int]bool{}
 	for _, p := range presets {

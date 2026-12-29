@@ -14,7 +14,7 @@ import (
 	"samuelks.com/rfx/internal/cli"
 )
 
-func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args []string, stdout io.Writer) error {
+func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args []string, stdout io.Writer) (err error) {
 	freq := fs.String("freq", "", "frequency to listen on, such as 433.92MHz (required)")
 	rbw := fs.String("rbw", "225kHz", "receiver bandwidth")
 	threshold := fs.Float64("threshold", -50, "OOK threshold in dBm, from -127.5 to 0")
@@ -29,7 +29,6 @@ func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args 
 		return errors.New("-freq is required")
 	}
 	req := rfx.SnifferRequest{ThresholdDBm: *threshold, Delay: *delay}
-	var err error
 	if req.Frequency, err = rfx.ParseFrequency(*freq); err != nil {
 		return err
 	}
@@ -45,7 +44,7 @@ func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args 
 	if err != nil {
 		return err
 	}
-	defer dev.Close() //nolint:errcheck // exiting, nothing to do with the error
+	defer conn.Close(dev, &err)
 
 	sub := dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindRawData, Buffer: 256})
 	defer sub.Close()
@@ -64,17 +63,17 @@ func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args 
 	// rfx.Device.SetSniffer.
 	fmt.Fprintln(os.Stderr, "The device stays in sniffer mode after exit; return to the analyzer from its menu.")
 
-	return printCaptures(ctx, sub, *count, formatCapture, stdout)
+	return printCaptures(ctx, dev, sub, *count, formatCapture, stdout)
 }
 
-func printCaptures(ctx context.Context, sub *rfx.Subscription, count int, format func(*rfx.RawData) string, w io.Writer) error {
+func printCaptures(ctx context.Context, dev *rfx.Device, sub *rfx.Subscription, count int, format func(*rfx.RawData) string, w io.Writer) error {
 	for n := 0; count == 0 || n < count; n++ {
 		select {
 		case <-ctx.Done():
 			return nil
 		case msg, ok := <-sub.C():
 			if !ok {
-				return errors.New("device disconnected")
+				return fmt.Errorf("connection lost: %w", dev.Err())
 			}
 			raw := msg.(*rfx.RawData)
 			if _, err := fmt.Fprintf(w, "%s %d %s\n", raw.Time.Format("15:04:05.000"), raw.Len(), format(raw)); err != nil {

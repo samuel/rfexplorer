@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,7 +174,8 @@ func TestReadAllRejectsBadInput(t *testing.T) {
 	for name, data := range map[string]string{
 		"not a recording": "hello",
 		"bad direction":   header + "x\x00\x01a",
-		"truncated":       header + "<\x00\x05ab",
+		"huge record":     header + "<\x00\xff\xff\xff\xff\x0fab",
+		"partial header":  header[:4],
 	} {
 		if _, err := ReadAll(bytes.NewReader([]byte(data))); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -181,6 +183,38 @@ func TestReadAllRejectsBadInput(t *testing.T) {
 	}
 	if _, err := NewPlayer(bytes.NewReader([]byte(header+">\x00\x02C0")), PlayerOptions{}); err == nil {
 		t.Error("recording without device data accepted")
+	}
+}
+
+func TestReadAllKeepsRecordsBeforeCut(t *testing.T) {
+	first := header + "<\x01\x02ab"
+	last := ">\x80\x01\x03cde"
+	for n := range len(last) {
+		recs, err := ReadAll(strings.NewReader(first + last[:n]))
+		if err != nil || len(recs) != 1 || string(recs[0].Data) != "ab" {
+			t.Errorf("last record cut to %d bytes: got %v, %v, want the first record", n, recs, err)
+		}
+	}
+	if recs, err := ReadAll(strings.NewReader(first + last)); err != nil || len(recs) != 2 {
+		t.Errorf("complete recording: got %v, %v", recs, err)
+	}
+}
+
+func TestPlayerLoopPeriod(t *testing.T) {
+	p, err := NewPlayer(strings.NewReader(header+"<\x05\x01a<\x05\x01b"), PlayerOptions{Speed: 1, Loop: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close() //nolint:errcheck // test cleanup
+	start := time.Now()
+	buf := make([]byte, 8)
+	for range 6 { // three loops, with a pause between them
+		if _, err := p.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(start); d < 2*minLoopPeriod {
+		t.Errorf("three loops took %s, want at least %s", d, 2*minLoopPeriod)
 	}
 }
 
