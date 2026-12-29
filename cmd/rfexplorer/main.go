@@ -123,8 +123,8 @@ func runTUI(ctx context.Context, conn *cli.Connection, logPath string) (err erro
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
-	return tui.Run(ctx, dev, tui.Options{Logger: logger})
+	defer conn.Close(&err)
+	return tui.Run(ctx, dev, conn.Reconnect, tui.Options{Logger: logger})
 }
 
 func runInfo(ctx context.Context, conn *cli.Connection, w io.Writer) (err error) {
@@ -132,7 +132,7 @@ func runInfo(ctx context.Context, conn *cli.Connection, w io.Writer) (err error)
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -179,7 +179,7 @@ func runScreenshot(ctx context.Context, conn *cli.Connection, path string) (err 
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -204,18 +204,29 @@ func runServe(ctx context.Context, conn *cli.Connection, addr string) (err error
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	return serve(ctx, dev, ln, logger)
+	return serve(ctx, dev, conn.Reconnect, ln, logger)
 }
 
-// serve runs the web display on ln until ctx is done or the device is lost.
-func serve(ctx context.Context, dev *rfx.Device, ln net.Listener, logger *slog.Logger) error {
-	var handler http.Handler = web.New(dev, logger)
+// reconnectFunc opens the device again after its connection was lost, trying
+// until ctx is done. It calls report with the reason attempts fail.
+type reconnectFunc = func(ctx context.Context, report func(error)) (*rfx.Device, error)
+
+// shutdownTimeout is how long requests may take to finish when serve ends.
+const shutdownTimeout = 2 * time.Second
+
+// serve runs the web display on ln until ctx is done, reconnecting when the
+// device is lost.
+func serve(ctx context.Context, dev *rfx.Device, reconnect reconnectFunc, ln net.Listener, logger *slog.Logger) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	display := web.New(dev, logger)
+	var handler http.Handler = display
 	if addr, ok := ln.Addr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
 		handler = web.LocalOnly(handler)
 	}
@@ -227,15 +238,34 @@ func serve(ctx context.Context, dev *rfx.Device, ln net.Listener, logger *slog.L
 	logger.Info("serving", "url", "http://"+ln.Addr().String())
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
-	var lost error
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-	case <-dev.Done():
-		lost = fmt.Errorf("connection lost: %w", dev.Err())
+	lost := dev.Done()
+	connected := make(chan *rfx.Device, 1)
+	for {
+		select {
+		case err := <-errCh:
+			return err
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			err := srv.Shutdown(shutdownCtx)
+			if errors.Is(err, context.DeadlineExceeded) {
+				// Browsers keep spare connections open without using them.
+				err = srv.Close()
+			}
+			return err
+		case <-lost:
+			lost = nil
+			logger.Error("connection lost, reconnecting", "error", dev.Err())
+			go func() {
+				dev, err := reconnect(ctx, func(err error) { logger.Info("still disconnected", "error", err) })
+				if err == nil {
+					connected <- dev
+				}
+			}()
+		case dev = <-connected:
+			logger.Info("reconnected")
+			lost = dev.Done()
+			display.SetDevice(dev)
+		}
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return errors.Join(lost, srv.Shutdown(shutdownCtx))
 }

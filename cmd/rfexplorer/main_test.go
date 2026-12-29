@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"image/png"
 	"io"
 	"log/slog"
 	"net"
@@ -43,15 +44,18 @@ func recordDevice(t *testing.T) string {
 		}
 		return nil
 	})
-	rec, err := record.Create(path, port)
+	rec, err := record.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, err := rfx.New(testContext(t), rec)
+	dev, err := rfx.New(testContext(t), rec.Wrap(port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -227,10 +231,19 @@ func TestServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unplugged, replug := make(chan struct{}), make(chan struct{})
+	reconnect := func(ctx context.Context, report func(error)) (*rfx.Device, error) {
+		report(rfx.ErrNoDevice)
+		close(unplugged)
+		<-replug
+		port := rfxtest.NewDevice(func([]byte) []byte { return []byte(testSetup + testConfig) })
+		return rfx.New(ctx, port)
+	}
+	ctx, cancel := context.WithCancel(testContext(t))
 	done := make(chan error, 1)
-	go func() { done <- serve(testContext(t), dev, ln, slog.New(slog.DiscardHandler)) }()
-
-	for host, want := range map[string]int{"": http.StatusOK, "example.com": http.StatusForbidden} {
+	go func() { done <- serve(ctx, dev, reconnect, ln, slog.New(slog.DiscardHandler)) }()
+	status := func(host string) int {
+		t.Helper()
 		req, err := http.NewRequestWithContext(testContext(t), http.MethodGet, "http://"+ln.Addr().String()+"/api/state", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -241,20 +254,40 @@ func TestServe(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = res.Body.Close() // only the status matters
-		if res.StatusCode != want {
-			t.Errorf("Host %q: status %d, want %d", host, res.StatusCode, want)
+		return res.StatusCode
+	}
+
+	for host, want := range map[string]int{"": http.StatusOK, "example.com": http.StatusForbidden} {
+		if got := status(host); got != want {
+			t.Errorf("Host %q: status %d, want %d", host, got, want)
 		}
 	}
 
-	errUnplugged := errors.New("unplugged")
-	port.Fail(errUnplugged)
+	port.Fail(errors.New("unplugged"))
+	<-unplugged
+	if got := status(""); got != http.StatusServiceUnavailable {
+		t.Errorf("status %d without a device", got)
+	}
+	// An unused connection must not make serve fail at the end.
+	spare, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spare.Close() //nolint:errcheck // test cleanup
+	close(replug)
+	for deadline := time.Now().Add(5 * time.Second); status("") != http.StatusOK; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not serving the new device")
+		}
+	}
+	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, errUnplugged) {
-			t.Errorf("serve = %v, want the read error", err)
+		if err != nil {
+			t.Errorf("serve = %v", err)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatal("still serving after the device was lost")
+		t.Fatal("still serving after ctx was done")
 	}
 }
 
@@ -266,5 +299,71 @@ func TestPrintCapturesReportsLostDevice(t *testing.T) {
 	port.Fail(errUnplugged)
 	if err := printCaptures(testContext(t), dev, sub, 0, captureFormats["hex"], io.Discard); !errors.Is(err, errUnplugged) {
 		t.Errorf("got %v, want the read error", err)
+	}
+}
+
+// recordReplies records a device that sends replies on its own, which answer
+// the commands sent to a replay.
+func recordReplies(t *testing.T, replies string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "session.rfxrec")
+	rec, err := record.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := rfxtest.NewDevice(nil)
+	port.Send([]byte(testSetup + testConfig + replies))
+	recorded := rec.Wrap(port)
+	if _, err := io.ReadFull(recorded, make([]byte, len(testSetup+testConfig+replies))); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPresetCommands(t *testing.T) {
+	rec := make([]byte, 35) // "$P" length:0x20 then 32 bytes
+	copy(rec, "$P\x20\x02\x01Remote")
+	rec[19], rec[20] = 0x78, 0x69 // 27000 kHz
+	rec[23], rec[24] = 0x60, 0x6d // 28000 kHz
+	rec[28], rec[29], rec[30] = 0xec, 0x88, 10
+	path := recordReplies(t, string(rec)+"\r\n#PCK\r\n")
+
+	var out bytes.Buffer
+	if err := run(testContext(t), []string{"presets", "list", "-replay", path}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Remote") {
+		t.Errorf("list:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run(testContext(t), []string{"presets", "export", "-replay", path}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var presets []rfx.Preset
+	if err := json.Unmarshal(out.Bytes(), &presets); err != nil || len(presets) != 1 || presets[0].Name != "Remote" {
+		t.Errorf("exported %s (%v)", out.String(), err)
+	}
+}
+
+func TestScreenshotCommand(t *testing.T) {
+	path := recordReplies(t, "$D"+strings.Repeat("\x01", 1024)+"\r\n")
+	out := filepath.Join(t.TempDir(), "screen.png")
+	if err := run(testContext(t), []string{"screenshot", "-replay", path, "-o", out}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // only read
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 128 || b.Dy() != 64 {
+		t.Errorf("screenshot is %v", b)
 	}
 }

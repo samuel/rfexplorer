@@ -133,7 +133,7 @@ func withPresets(ctx context.Context, conn *cli.Connection, f func(context.Conte
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	return f(ctx, dev)

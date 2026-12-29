@@ -44,7 +44,7 @@ func runSniff(ctx context.Context, fs *flag.FlagSet, conn *cli.Connection, args 
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 
 	sub := dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindRawData, Buffer: 256})
 	defer sub.Close()

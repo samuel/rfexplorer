@@ -1,6 +1,11 @@
 package main
 
 import (
+	"slices"
+	"sync"
+
+	"gioui.org/app"
+
 	"context"
 	"errors"
 	"image"
@@ -24,18 +29,19 @@ import (
 )
 
 func TestConfigSaver(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "ui.json")
+	path := filepath.Join(t.TempDir(), "sub", "devices.json")
 	var errs []error
 	s := newConfigSaver(path, func(err error) { errs = append(errs, err) })
 	cfg := &UIConfig{}
+	cfg.Device("B").SetBandSetFor(3, "other")
 	for i := range 20 {
-		cfg.SetBandSetFor(i, "set")
+		cfg.Device("A").SetBandSetFor(i, "set")
 		if err := s.Save(cfg); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Changes after Save must not affect what is written.
-	cfg.SetBandSetFor(99, "late")
+	cfg.Device("A").SetBandSetFor(99, "late")
 	s.Close()
 	if len(errs) > 0 {
 		t.Fatal(errs)
@@ -45,8 +51,9 @@ func TestConfigSaver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.PresetOverlays) != 20 || got.BandSetFor(19) != "set" || got.BandSetFor(99) != "" {
-		t.Fatalf("saved %+v", got.PresetOverlays)
+	a, b := got.Device("A"), got.Device("B")
+	if len(a.PresetOverlays) != 20 || a.BandSetFor(19) != "set" || a.BandSetFor(99) != "" || b.BandSetFor(3) != "other" {
+		t.Fatalf("saved %+v and %+v", a, b)
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
@@ -136,13 +143,8 @@ func TestPresetEditorCheck(t *testing.T) {
 	}
 }
 
-func newTestUI(t *testing.T, handler rfxtest.Handler) *UI {
+func newTestDevice(t *testing.T, handler rfxtest.Handler) (*rfx.Device, *rfxtest.Device) {
 	t.Helper()
-	// Keep the user's configuration out of the test.
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("AppData", dir)
 	port := rfxtest.NewDevice(func(cmd []byte) []byte {
 		if string(cmd) == "C0" {
 			return []byte("#C2-M:006,005,01.34\r\n#C2-F:2400000,0855854,0000,-120,0112,1,000,0015000,2700000,0600000,00510,0000,000\r\n")
@@ -158,11 +160,20 @@ func newTestUI(t *testing.T, handler rfxtest.Handler) *UI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ui := NewUI(dev, slog.New(slog.DiscardHandler))
-	t.Cleanup(func() {
-		ui.Close()
-		_ = dev.Close() //nolint:errcheck // test cleanup
-	})
+	t.Cleanup(func() { _ = dev.Close() }) //nolint:errcheck // test cleanup
+	return dev, port
+}
+
+func newTestUI(t *testing.T, handler rfxtest.Handler) *UI {
+	t.Helper()
+	// Keep the user's configuration out of the test.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("AppData", dir)
+	dev, _ := newTestDevice(t, handler)
+	ui := NewUI(dev, nil, slog.New(slog.DiscardHandler))
+	t.Cleanup(ui.Close)
 	return ui
 }
 
@@ -265,8 +276,8 @@ func TestPresetEditorActions(t *testing.T) {
 			t.Fatal("overlay changed before the preset was applied")
 		}
 		finishCommand(ui, err)
-		if shown := ui.ChannelOverview.bandSet != nil; shown != (err == nil) || (ui.uiConfig.BandSetFor(3) == set) != (err == nil) {
-			t.Errorf("apply with error %v: overlay shown %v, saved %q", err, shown, ui.uiConfig.BandSetFor(3))
+		if shown := ui.ChannelOverview.bandSet != nil; shown != (err == nil) || (ui.deviceConfig.BandSetFor(3) == set) != (err == nil) {
+			t.Errorf("apply with error %v: overlay shown %v, saved %q", err, shown, ui.deviceConfig.BandSetFor(3))
 		}
 	}
 
@@ -354,7 +365,7 @@ func TestHeatMapDecaysAndResets(t *testing.T) {
 // The whole window lays out in each state without a display.
 func TestLayout(t *testing.T) {
 	ui := newTestUI(t, nil)
-	ui.setConfig(ui.dev.Config())
+	ui.setDevice(ui.dev)
 	var r input.Router
 	show := func() { frame(&r, func(gtx layout.Context) { ui.Layout(gtx) }) }
 	show()
@@ -370,4 +381,128 @@ func TestLayout(t *testing.T) {
 	ui.sniffing = true
 	ui.presetEditor.OpenNew(0, "")
 	show()
+}
+
+func TestAverageShown(t *testing.T) {
+	sw := NewSpectrumWidget()
+	add := func(level float32) float32 {
+		sw.Update(&rfx.Sweep{Step: rfx.MHz, Samples: []float32{level}})
+		return sw.level().Samples[0]
+	}
+	add(-10)
+	sw.SetAveraging(true)
+	add(-50)
+	if got := add(-30); math.Abs(float64(got)+33) > 0.1 {
+		t.Errorf("average %v, want the mean power of -50 and -30 dBm", got)
+	}
+	sw.SetAveraging(false)
+	if got := add(-20); got != -20 {
+		t.Errorf("latest sweep %v, want -20", got)
+	}
+}
+
+// identified answers the serial number query and has no presets.
+func identified(serial string) rfxtest.Handler {
+	return func(cmd []byte) []byte {
+		switch string(cmd) {
+		case "Cn":
+			return []byte("#Sn" + serial + "\r\n")
+		case "CP\x00":
+			return []byte("#PCK\r\n")
+		}
+		return nil
+	}
+}
+
+func TestOverlaysBySerialNumber(t *testing.T) {
+	ui := newTestUI(t, nil)
+	set := ui.bandSets[0].Name
+	p := rfx.Preset{Index: 3, Name: "WiFi", Start: ui.dev.Config().Start, Stop: ui.dev.Config().Stop()}
+	ui.config = ui.dev.Config()
+	show := func() string {
+		ui.setPresets([]rfx.Preset{p})
+		if bs := ui.ChannelOverview.bandSet; bs != nil {
+			return bs.Name
+		}
+		return ""
+	}
+
+	ui.deviceConfig.SetBandSetFor(3, set) // before the device is known
+	ui.setSerial("A")
+	if got := show(); got != "" {
+		t.Errorf("unidentified device's overlay %q shown for A", got)
+	}
+	ui.deviceConfig.SetBandSetFor(3, set)
+	ui.presetEditor.OpenPreset(&p, set)
+	ui.setSerial("A")
+	if !ui.presetEditor.Active {
+		t.Error("editor closed when the same device came back")
+	}
+	ui.setSerial("B")
+	if ui.presetEditor.Active || len(ui.presets) != 0 {
+		t.Error("another device's presets still shown")
+	}
+	if got := show(); got != "" {
+		t.Errorf("A's overlay %q shown for B", got)
+	}
+	ui.setSerial("A")
+	if got := show(); got != set {
+		t.Errorf("overlay %q for A, want %q", got, set)
+	}
+}
+
+func TestReconnect(t *testing.T) {
+	ui := newTestUI(t, nil)
+	ui.window = new(app.Window)
+	dev, port := newTestDevice(t, identified("AAAABBBBCCCCDDDD"))
+	dev2, port2 := newTestDevice(t, identified("1111222233334444"))
+	replug := make(chan struct{})
+	ui.reconnect = func(ctx context.Context, report func(error)) (*rfx.Device, error) {
+		report(rfx.ErrNoDevice)
+		select {
+		case <-replug:
+			replug = nil // the next call waits for the end of the test
+			return dev2, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ui.receive(ctx, dev) })
+	wg.Go(ui.runCommands)
+	defer wg.Wait()
+	defer close(ui.stop)
+	defer func() {
+		// Ends receive.
+		_ = dev.Close()  //nolint:errcheck // test cleanup
+		_ = dev2.Close() //nolint:errcheck // test cleanup
+	}()
+	defer cancel()
+	// until runs posted updates until ok.
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.After(5 * time.Second); !ok(); {
+			select {
+			case f := <-ui.updates:
+				f()
+			case <-deadline:
+				t.Fatalf("%s: serial %q, lost %q, status %q", what, ui.serial, ui.lost, ui.status)
+			}
+		}
+	}
+
+	until("identifying", func() bool { return ui.serial == "AAAA-BBBB-CCCC-DDDD" })
+	ui.setLCD(false)
+	until("turning the LCD off", func() bool { return !ui.lcdOn })
+	port.Fail(errors.New("unplugged"))
+	until("losing the device", func() bool { return strings.Contains(ui.lost, rfx.ErrNoDevice.Error()) })
+	close(replug)
+	until("reconnecting", func() bool { return ui.lost == "" && ui.serial == "1111-2222-3333-4444" })
+	if ui.dev != dev2 {
+		t.Error("still using the old device")
+	}
+	if !slices.ContainsFunc(port2.Commands(), func(cmd []byte) bool { return string(cmd) == "L0" }) {
+		t.Errorf("LCD not turned off again: sent %q", port2.Commands())
+	}
 }

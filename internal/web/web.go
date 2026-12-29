@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -36,9 +37,11 @@ const (
 
 // Server is the HTTP handler for the web UI.
 type Server struct {
-	dev    *rfx.Device
 	logger *slog.Logger
 	mux    *http.ServeMux
+
+	mu  sync.RWMutex
+	dev *rfx.Device
 }
 
 // New returns a server for dev. A nil logger discards messages.
@@ -56,6 +59,45 @@ func New(dev *rfx.Device, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /api/presets", s.handlePresets)
 	s.mux.HandleFunc("GET /ws", s.handleStream)
 	return s
+}
+
+// SetDevice replaces the device after its connection was lost. Clients of the
+// lost device are disconnected and get the new one when they connect again.
+func (s *Server) SetDevice(dev *rfx.Device) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dev = dev
+}
+
+func (s *Server) device() *rfx.Device {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dev
+}
+
+// lostError returns why the connection to dev ended, or nil if it is up.
+func lostError(dev *rfx.Device) error {
+	select {
+	case <-dev.Done():
+	default:
+		return nil
+	}
+	if err := dev.Err(); err != nil {
+		return fmt.Errorf("device disconnected: %w", err)
+	}
+	return errors.New("device disconnected")
+}
+
+// maxCloseReason is the longest reason a WebSocket close frame can hold.
+const maxCloseReason = 123
+
+// closeReason shortens err's text to fit a close frame.
+func closeReason(err error) string {
+	reason := err.Error()
+	if len(reason) > maxCloseReason {
+		reason = strings.ToValidUTF8(reason[:maxCloseReason], "")
+	}
+	return reason
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -185,10 +227,10 @@ func newConfigMsg(c rfx.SweepConfig, boards []rfx.Board, sniffing bool) configMs
 	}
 }
 
-// configMsg describes the device's current configuration.
-func (s *Server) configMsg() configMsg {
-	_, sniffing := s.dev.Sniffer()
-	return newConfigMsg(s.dev.Config(), s.dev.Boards(), sniffing)
+// currentConfig describes dev's current configuration.
+func currentConfig(dev *rfx.Device) configMsg {
+	_, sniffing := dev.Sniffer()
+	return newConfigMsg(dev.Config(), dev.Boards(), sniffing)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -199,16 +241,21 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
+	dev := s.device()
+	if err := lostError(dev); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	writeJSON(w, struct {
 		Info   infoMsg   `json:"info"`
 		Config configMsg `json:"config"`
-	}{newInfoMsg(s.dev.Info()), s.configMsg()})
+	}{newInfoMsg(dev.Info()), currentConfig(dev)})
 }
 
 func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), commandTimeout)
 	defer cancel()
-	presets, err := s.dev.Presets(ctx)
+	presets, err := s.device().Presets(ctx)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -232,14 +279,19 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	sub := s.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig | rfx.KindCalculator, Buffer: clientBuffer})
+	dev := s.device()
+	if err := lostError(dev); err != nil {
+		conn.Close(websocket.StatusGoingAway, closeReason(err)) //nolint:errcheck // the client may already be gone
+		return
+	}
+	sub := dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig | rfx.KindCalculator, Buffer: clientBuffer})
 	defer sub.Close()
 
 	// Results of commands are sent by the writer so writes never overlap.
 	results := make(chan resultMsg, 4)
 	go func() {
 		defer cancel()
-		s.readCommands(ctx, conn, results)
+		s.readCommands(ctx, conn, dev, results)
 	}()
 
 	send := func(v any) error {
@@ -247,10 +299,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		defer wcancel()
 		return wsjson.Write(wctx, conn, v)
 	}
-	if err := send(newInfoMsg(s.dev.Info())); err != nil {
+	if err := send(newInfoMsg(dev.Info())); err != nil {
 		return
 	}
-	if err := send(s.configMsg()); err != nil {
+	if err := send(currentConfig(dev)); err != nil {
 		return
 	}
 	for {
@@ -263,22 +315,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			v = res
 		case msg, ok := <-sub.C():
 			if !ok {
-				reason := "device disconnected"
-				if err := s.dev.Err(); err != nil {
-					reason = err.Error()
-				}
-				conn.Close(websocket.StatusGoingAway, reason) //nolint:errcheck // the client may already be gone
+				// The subscription ends just before the device is done.
+				<-dev.Done()
+				conn.Close(websocket.StatusGoingAway, closeReason(lostError(dev))) //nolint:errcheck // the client may already be gone
 				return
 			}
 			switch msg := msg.(type) {
 			case *rfx.Sweep:
 				v = sweepMsg{Type: "sweep", Start: int64(msg.Start), Step: int64(msg.Step), Samples: msg.Samples}
 			case *rfx.SweepConfig:
-				v = newConfigMsg(*msg, s.dev.Boards(), false)
+				v = newConfigMsg(*msg, dev.Boards(), false)
 			case *rfx.SnifferConfig:
-				v = newConfigMsg(s.dev.Config(), s.dev.Boards(), true)
+				v = newConfigMsg(dev.Config(), dev.Boards(), true)
 			case *rfx.CalculatorChange:
-				v = s.configMsg()
+				v = currentConfig(dev)
 			default:
 				continue
 			}
@@ -292,7 +342,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 // readCommands runs the client's commands one at a time until the
 // connection closes.
-func (s *Server) readCommands(ctx context.Context, conn *websocket.Conn, results chan<- resultMsg) {
+func (s *Server) readCommands(ctx context.Context, conn *websocket.Conn, dev *rfx.Device, results chan<- resultMsg) {
 	for {
 		var cmd command
 		if err := wsjson.Read(ctx, conn, &cmd); err != nil {
@@ -303,7 +353,7 @@ func (s *Server) readCommands(ctx context.Context, conn *websocket.Conn, results
 			return
 		}
 		res := resultMsg{Type: "result", Cmd: cmd.Cmd}
-		if err := s.run(ctx, cmd); err != nil {
+		if err := run(ctx, dev, cmd); err != nil {
 			res.Error = err.Error()
 		}
 		select {
@@ -314,12 +364,12 @@ func (s *Server) readCommands(ctx context.Context, conn *websocket.Conn, results
 	}
 }
 
-func (s *Server) run(ctx context.Context, cmd command) error {
+func run(ctx context.Context, dev *rfx.Device, cmd command) error {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	switch cmd.Cmd {
 	case "sweep":
-		cfg := s.dev.Config()
+		cfg := dev.Config()
 		req := rfx.SweepRequest{Start: cmd.Start, Stop: cmd.Stop, AmpTop: cfg.AmpTop, AmpBottom: cfg.AmpBottom}
 		if cmd.AmpTop != nil {
 			req.AmpTop = *cmd.AmpTop
@@ -327,17 +377,17 @@ func (s *Server) run(ctx context.Context, cmd command) error {
 		if cmd.AmpBottom != nil {
 			req.AmpBottom = *cmd.AmpBottom
 		}
-		_, err := s.dev.SetSweep(ctx, req)
+		_, err := dev.SetSweep(ctx, req)
 		return err
 	case "calculator":
-		return s.dev.SetCalculator(ctx, cmd.Mode)
+		return dev.SetCalculator(ctx, cmd.Mode)
 	case "preset":
-		_, err := s.dev.ApplyPreset(ctx, cmd.Preset)
+		_, err := dev.ApplyPreset(ctx, cmd.Preset)
 		return err
 	case "hold":
-		return s.dev.Hold(ctx)
+		return dev.Hold(ctx)
 	case "resume":
-		_, err := s.dev.Resume(ctx)
+		_, err := dev.Resume(ctx)
 		return err
 	}
 	return fmt.Errorf("unknown command %q", cmd.Cmd)

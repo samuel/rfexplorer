@@ -37,6 +37,7 @@ var keyHelp = []string{
 	" v  5.8 GHz FPV channels",
 	" m  max hold   r  realtime",
 	" h  hold       c  continue",
+	" a  average on/off",
 	" l  LCD on/off",
 	" s  screen dump on/off",
 	" q  quit",
@@ -102,7 +103,8 @@ func (s *setting[T]) change(v T) func(err error) {
 // command is a device command run by the command worker.
 type command struct {
 	name string
-	run  func(ctx context.Context) error
+	dev  *rfx.Device
+	run  func(ctx context.Context, dev *rfx.Device) error
 	done func(err error) // if set, called on the event loop with the outcome
 }
 
@@ -111,10 +113,21 @@ type result struct {
 	err error
 }
 
+// Reconnect opens the device again after its connection was lost, trying
+// until ctx is done. It calls report with the reason attempts fail.
+type Reconnect func(ctx context.Context, report func(error)) (*rfx.Device, error)
+
+// link is news from reconnecting: the device, or why an attempt failed.
+type link struct {
+	dev *rfx.Device
+	err error
+}
+
 type tui struct {
-	dev    *rfx.Device
-	screen tcell.Screen
-	logger *slog.Logger
+	dev       *rfx.Device
+	reconnect Reconnect
+	screen    tcell.Screen
+	logger    *slog.Logger
 
 	// cmds holds commands for the worker, which runs them in order and
 	// reports on results.
@@ -127,6 +140,9 @@ type tui struct {
 	sweep      *rfx.Sweep
 	lcd        *rfx.ScreenImage
 	maxHold    trace.MaxHold
+	averaging  bool
+	average    *trace.Average // updated while averaging
+	lost       string         // set while disconnected: why, and what is being done
 	status     string
 	statusErr  bool
 	lcdEnabled setting[bool]
@@ -140,9 +156,9 @@ type tui struct {
 	cols, heldCols []float32
 }
 
-// Run shows the spectrum display until ctx is done, the user quits or the
-// device connection fails. The terminal is restored before it returns.
-func Run(ctx context.Context, dev *rfx.Device, opts Options) (err error) {
+// Run shows the spectrum display until ctx is done or the user quits. When the
+// device connection fails, it continues with the device reconnect returns. The terminal is restored before it returns.
+func Run(ctx context.Context, dev *rfx.Device, reconnect Reconnect, opts Options) (err error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -168,6 +184,8 @@ func Run(ctx context.Context, dev *rfx.Device, opts Options) (err error) {
 	_, sniffing := dev.Sniffer()
 	t := &tui{
 		dev:          dev,
+		reconnect:    reconnect,
+		average:      trace.NewAverage(trace.DefaultAverageSweeps),
 		screen:       screen,
 		logger:       logger,
 		cmds:         make(chan command, 8),
@@ -207,7 +225,7 @@ func (t *tui) work(ctx context.Context) {
 		case <-ctx.Done():
 		case c := <-t.cmds:
 			cmdCtx, cancel := context.WithTimeout(ctx, commandTimeout)
-			err := c.run(cmdCtx)
+			err := c.run(cmdCtx, c.dev)
 			cancel()
 			t.results <- result{c, err}
 		}
@@ -232,25 +250,39 @@ func (t *tui) restore() error {
 	return nil
 }
 
-// handleEvents runs the display until ctx is done, the user quits or the
-// connection fails.
+// handleEvents runs the display until ctx is done or the user quits. It
+// reconnects when the device is lost.
 func (t *tui) handleEvents(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	sub := t.dev.Subscribe(rfx.SubscribeOptions{})
-	defer sub.Close()
+	defer func() { sub.Close() }()
+	messages := sub.C()
+	links := make(chan link)
 	events := t.screen.EventQ()
 	t.draw()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case msg, ok := <-sub.C():
-			if !ok {
-				if err := t.dev.Err(); err != nil {
-					return fmt.Errorf("connection lost: %w", err)
-				}
-				return errors.New("connection closed")
+		case msg, ok := <-messages:
+			if ok {
+				t.handleMessage(msg)
+				break
 			}
-			t.handleMessage(msg)
+			messages = nil
+			<-t.dev.Done()
+			t.setLost("connection lost", t.dev.Err())
+			go t.runReconnect(ctx, links)
+		case l := <-links:
+			if l.err != nil {
+				t.setLost("disconnected", l.err)
+				break
+			}
+			sub.Close()
+			sub = l.dev.Subscribe(rfx.SubscribeOptions{})
+			messages = sub.C()
+			t.setDevice(l.dev)
 		case ev := <-events:
 			switch ev := ev.(type) {
 			case *tcell.EventResize:
@@ -265,6 +297,54 @@ func (t *tui) handleEvents(ctx context.Context) error {
 		}
 		t.draw()
 	}
+}
+
+// runReconnect reconnects and sends the progress to links until ctx is done.
+func (t *tui) runReconnect(ctx context.Context, links chan<- link) {
+	send := func(l link) {
+		select {
+		case links <- l:
+		case <-ctx.Done():
+		}
+	}
+	dev, err := t.reconnect(ctx, func(err error) { send(link{err: err}) })
+	send(link{dev, err})
+}
+
+func (t *tui) setLost(what string, err error) {
+	t.logger.Error(what, "error", err)
+	t.lost = fmt.Sprintf("%s, reconnecting (%v)", what, err)
+}
+
+// setDevice continues with a device that was connected again, which may have
+// been restarted or be another one.
+func (t *tui) setDevice(dev *rfx.Device) {
+	t.logger.Info("reconnected")
+	t.dev = dev
+	t.lost, t.status = "", ""
+	t.config, t.boards = dev.Config(), dev.Boards()
+	_, t.sniffing = dev.Sniffer()
+	t.sweep, t.lcd = nil, nil
+	t.maxHold.Reset()
+	t.average.Reset()
+	if !t.lcdEnabled.want {
+		t.command("set LCD", setLCD(false), t.lcdEnabled.change(false))
+	}
+	if t.dumping.want {
+		t.command("set screen dump", setScreenDump(true), t.dumping.change(true))
+	}
+}
+
+func setLCD(on bool) func(context.Context, *rfx.Device) error {
+	return func(ctx context.Context, dev *rfx.Device) error { return dev.SetLCD(ctx, on) }
+}
+
+func setScreenDump(on bool) func(context.Context, *rfx.Device) error {
+	return func(ctx context.Context, dev *rfx.Device) error { return dev.SetScreenDump(ctx, on) }
+}
+
+func setCalculator(mode rfx.CalculatorMode) func(context.Context, *rfx.Device) error {
+	return func(ctx context.Context, dev *rfx.Device) error { return dev.SetCalculator(ctx, mode) }
 }
 
 func (t *tui) handleMessage(msg rfx.Message) {
@@ -282,6 +362,9 @@ func (t *tui) handleMessage(msg rfx.Message) {
 		t.sniffing = false
 		t.sweep = msg
 		t.maxHold.Add(msg)
+		if t.averaging {
+			t.average.Add(msg)
+		}
 	case *rfx.CalculatorChange:
 		t.logger.Info("calculator", "mode", msg.Mode.String())
 		t.config.Calculator = msg.Mode
@@ -296,8 +379,8 @@ func (t *tui) handleMessage(msg rfx.Message) {
 
 // command queues run for the worker and shows its name on the status line.
 // done, if set, is called on the event loop with the outcome.
-func (t *tui) command(name string, run func(ctx context.Context) error, done func(err error)) {
-	c := command{name: name, run: run, done: done}
+func (t *tui) command(name string, run func(ctx context.Context, dev *rfx.Device) error, done func(err error)) {
+	c := command{name: name, dev: t.dev, run: run, done: done}
 	select {
 	case t.cmds <- c:
 		t.status, t.statusErr = name+"...", false
@@ -324,15 +407,15 @@ func (t *tui) finish(r result) {
 func (t *tui) toggleOverlay(o overlay, name string, start, stop rfx.Frequency) {
 	if t.overlay.want == o {
 		// Queued like the others so that outcomes are handled in order.
-		t.command("hide channels", func(context.Context) error { return nil }, t.overlay.change(overlayNone))
+		t.command("hide channels", func(context.Context, *rfx.Device) error { return nil }, t.overlay.change(overlayNone))
 		return
 	}
-	t.command(name, t.setRange(start, stop), t.overlay.change(o))
+	t.command(name, setRange(start, stop), t.overlay.change(o))
 }
 
-func (t *tui) setRange(start, stop rfx.Frequency) func(ctx context.Context) error {
-	return func(ctx context.Context) error {
-		_, err := t.dev.SetSweep(ctx, rfx.SweepRequest{Start: start, Stop: stop, AmpTop: 0, AmpBottom: -120})
+func setRange(start, stop rfx.Frequency) func(context.Context, *rfx.Device) error {
+	return func(ctx context.Context, dev *rfx.Device) error {
+		_, err := dev.SetSweep(ctx, rfx.SweepRequest{Start: start, Stop: stop, AmpTop: 0, AmpBottom: -120})
 		return err
 	}
 }
@@ -349,24 +432,27 @@ func (t *tui) handleKey(ev *tcell.EventKey) bool {
 	switch ev.Str() {
 	case "q":
 		return true
+	case "a":
+		t.averaging = !t.averaging
+		t.average.Reset()
 	case "c":
-		t.command("continue", func(ctx context.Context) error {
-			_, err := t.dev.Resume(ctx)
+		t.command("continue", func(ctx context.Context, dev *rfx.Device) error {
+			_, err := dev.Resume(ctx)
 			return err
 		}, nil)
 	case "h":
-		t.command("hold", t.dev.Hold, nil)
+		t.command("hold", func(ctx context.Context, dev *rfx.Device) error { return dev.Hold(ctx) }, nil)
 	case "l":
 		on := !t.lcdEnabled.want
-		t.command("set LCD", func(ctx context.Context) error { return t.dev.SetLCD(ctx, on) }, t.lcdEnabled.change(on))
+		t.command("set LCD", setLCD(on), t.lcdEnabled.change(on))
 	case "m":
-		t.command("set max hold", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorMaxHold) }, nil)
+		t.command("set max hold", setCalculator(rfx.CalculatorMaxHold), nil)
 	case "r":
-		t.command("set realtime", func(ctx context.Context) error { return t.dev.SetCalculator(ctx, rfx.CalculatorNormal) }, nil)
+		t.command("set realtime", setCalculator(rfx.CalculatorNormal), nil)
 	case "s":
 		on := !t.dumping.want
 		t.lcd = nil
-		t.command("set screen dump", func(ctx context.Context) error { return t.dev.SetScreenDump(ctx, on) }, t.dumping.change(on))
+		t.command("set screen dump", setScreenDump(on), t.dumping.change(on))
 	case "v":
 		t.toggleOverlay(overlayFPV, "select FPV range", 5350*rfx.MHz, 5950*rfx.MHz)
 	case "w":
@@ -387,7 +473,7 @@ func (t *tui) draw() {
 	t.screen.Clear()
 	defer t.screen.Show()
 
-	if t.dumping.want {
+	if t.dumping.want && t.lost == "" {
 		if t.lcd != nil {
 			t.drawLCD()
 		} else {
@@ -398,7 +484,9 @@ func (t *tui) draw() {
 
 	width, height := t.screen.Size()
 	t.drawInfo(height)
-	if t.status != "" {
+	if t.lost != "" {
+		t.screen.PutStrStyled(leftWidth, 0, t.lost, styleError)
+	} else if t.status != "" {
 		style := styleNormal
 		if t.statusErr {
 			style = styleError
@@ -440,6 +528,10 @@ func (t *tui) draw() {
 	}
 
 	s := t.sweep
+	if t.averaging && t.average.Count() > 0 {
+		avg := t.average.Trace()
+		s = &avg
+	}
 	if t.overlay.want == overlayWiFi {
 		t.drawChannels(s, left, plotW, bottom, ampToY)
 	} else {
@@ -477,6 +569,9 @@ func (t *tui) drawInfo(height int) {
 		if b.Known() {
 			lines = append(lines, fmt.Sprintf("  %.3f-%.3f", b.Min.MHz(), b.Max.MHz()), fmt.Sprintf("  max span %s", b.MaxSpan))
 		}
+	}
+	if t.averaging {
+		lines = append(lines, fmt.Sprintf("Average of %d sweeps", trace.DefaultAverageSweeps))
 	}
 	lines = append(append(lines, ""), keyHelp...)
 	for i, l := range lines {

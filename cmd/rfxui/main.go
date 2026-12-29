@@ -62,7 +62,7 @@ func run(ctx context.Context, logger *slog.Logger, conn *cli.Connection, maxHold
 	if err != nil {
 		return err
 	}
-	defer conn.Close(dev, &err)
+	defer conn.Close(&err)
 
 	// The device is only changed when asked to.
 	if maxHold {
@@ -76,7 +76,7 @@ func run(ctx context.Context, logger *slog.Logger, conn *cli.Connection, maxHold
 		}
 	}
 
-	ui := NewUI(dev, logger)
+	ui := NewUI(dev, conn.Reconnect, logger)
 	defer ui.Close()
 	w := new(app.Window)
 	w.Option(app.Title("RF-Explorer"))

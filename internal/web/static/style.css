@@ -77,6 +77,10 @@ aside {
 form { display: flex; flex-direction: column; gap: 8px; }
 label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
 
+label.check { flex-direction: row; align-items: center; gap: 6px; }
+
+label.check input { width: auto; }
+
 input, select, button {
   font: inherit;
   color: var(--text);

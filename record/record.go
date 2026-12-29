@@ -28,21 +28,22 @@ const (
 	ToDevice   byte = '>'
 )
 
-// Recorder is a serial port that records the traffic of the port it wraps.
-type Recorder struct {
-	port  io.ReadWriteCloser
+// Recording saves the traffic of serial ports. Several ports may be recorded
+// one after another, such as when a device is reconnected.
+type Recording struct {
 	start time.Time
 
-	mu  sync.Mutex
-	w   *bufio.Writer
-	c   io.Closer
-	err error
+	mu     sync.Mutex
+	w      *bufio.Writer
+	c      io.Closer
+	closed bool
+	err    error
 }
 
-// NewRecorder records the traffic of port to w. Closing the recorder closes
-// port, and w if it is an io.Closer.
-func NewRecorder(port io.ReadWriteCloser, w io.Writer) (*Recorder, error) {
-	r := &Recorder{port: port, start: time.Now(), w: bufio.NewWriter(w)}
+// NewRecording starts a recording that is written to w. Closing it closes w
+// if that is an io.Closer.
+func NewRecording(w io.Writer) (*Recording, error) {
+	r := &Recording{start: time.Now(), w: bufio.NewWriter(w)}
 	if c, ok := w.(io.Closer); ok {
 		r.c = c
 	}
@@ -52,13 +53,13 @@ func NewRecorder(port io.ReadWriteCloser, w io.Writer) (*Recorder, error) {
 	return r, nil
 }
 
-// Create records the traffic of port to a new file at path.
-func Create(path string, port io.ReadWriteCloser) (*Recorder, error) {
+// Create starts a recording in a new file at path.
+func Create(path string) (*Recording, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("record: %w", err)
 	}
-	r, err := NewRecorder(port, f)
+	r, err := NewRecording(f)
 	if err != nil {
 		_ = f.Close() // reporting the header error
 		return nil, err
@@ -66,13 +67,19 @@ func Create(path string, port io.ReadWriteCloser) (*Recorder, error) {
 	return r, nil
 }
 
-func (r *Recorder) record(dir byte, p []byte) {
+// Wrap returns port with its traffic recorded. Closing it closes port but not
+// the recording.
+func (r *Recording) Wrap(port io.ReadWriteCloser) io.ReadWriteCloser {
+	return &recordedPort{port: port, rec: r}
+}
+
+func (r *Recording) record(dir byte, p []byte) {
 	if len(p) == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.err != nil {
+	if r.closed || r.err != nil {
 		return
 	}
 	var hdr [1 + 2*binary.MaxVarintLen64]byte
@@ -88,43 +95,62 @@ func (r *Recorder) record(dir byte, p []byte) {
 	}
 }
 
-// Read reads from the port and records what was read.
-func (r *Recorder) Read(p []byte) (int, error) {
-	n, err := r.port.Read(p)
-	r.record(FromDevice, p[:n])
-	return n, err
-}
-
-// Write records p and writes it to the port.
-func (r *Recorder) Write(p []byte) (int, error) {
-	r.record(ToDevice, p)
-	return r.port.Write(p)
+func (r *Recording) flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	if err := r.w.Flush(); err != nil && r.err == nil {
+		r.err = err
+	}
 }
 
 // Err returns the first error writing the recording.
-func (r *Recorder) Err() error {
+func (r *Recording) Err() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.err
 }
 
-// Close closes the port and finishes the recording.
-func (r *Recorder) Close() error {
-	err := r.port.Close()
+// Close finishes the recording and returns the first error writing it.
+// Traffic after that is not recorded.
+func (r *Recording) Close() error {
+	r.flush()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if ferr := r.w.Flush(); ferr != nil && r.err == nil {
-		r.err = ferr
-	}
-	if r.c != nil {
-		if cerr := r.c.Close(); cerr != nil && r.err == nil {
-			r.err = cerr
+	if !r.closed && r.c != nil {
+		if err := r.c.Close(); err != nil && r.err == nil {
+			r.err = err
 		}
-		r.c = nil
 	}
-	if err == nil && r.err != nil {
-		err = fmt.Errorf("record: %w", r.err)
+	r.closed = true
+	if r.err != nil {
+		return fmt.Errorf("record: %w", r.err)
 	}
+	return nil
+}
+
+// recordedPort is a serial port whose traffic is recorded.
+type recordedPort struct {
+	port io.ReadWriteCloser
+	rec  *Recording
+}
+
+func (p *recordedPort) Read(b []byte) (int, error) {
+	n, err := p.port.Read(b)
+	p.rec.record(FromDevice, b[:n])
+	return n, err
+}
+
+func (p *recordedPort) Write(b []byte) (int, error) {
+	p.rec.record(ToDevice, b)
+	return p.port.Write(b)
+}
+
+func (p *recordedPort) Close() error {
+	err := p.port.Close()
+	p.rec.flush()
 	return err
 }
 

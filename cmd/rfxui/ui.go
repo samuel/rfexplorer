@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -25,6 +24,7 @@ import (
 	"gioui.org/widget/material"
 	"samuelks.com/bandplan"
 	"samuelks.com/rfx"
+	"samuelks.com/rfx/trace"
 )
 
 // defaultMargin is a margin applied in multiple places to give
@@ -137,10 +137,15 @@ func (ff *freqField) submitted(gtx layout.Context) (f rfx.Frequency, ok bool, er
 // command is a device command run by the command worker.
 type command struct {
 	name string
-	run  func(ctx context.Context) error
+	dev  *rfx.Device
+	run  func(ctx context.Context, dev *rfx.Device) error
 	// done, if set, runs on the UI goroutine with the result.
 	done func(err error)
 }
+
+// reconnectFunc opens the device again after its connection was lost, trying
+// until ctx is done. It calls report with the reason attempts fail.
+type reconnectFunc func(ctx context.Context, report func(error)) (*rfx.Device, error)
 
 // UI is the desktop application. All of its state is owned by the goroutine
 // that runs Run: other goroutines hand it work through post.
@@ -150,13 +155,15 @@ type UI struct {
 	Spectrum        *SpectrumWidget
 	ChannelOverview *ChannelOverviewWidget
 
-	dev     *rfx.Device
-	logger  *slog.Logger
-	window  *app.Window
-	updates chan func()
-	cmds    chan command
-	stop    chan struct{}
+	dev       *rfx.Device
+	reconnect reconnectFunc
+	logger    *slog.Logger
+	window    *app.Window
+	updates   chan func()
+	cmds      chan command
+	stop      chan struct{}
 
+	lost      string // set while disconnected: why, and what is being done
 	status    string
 	statusErr bool
 
@@ -166,12 +173,12 @@ type UI struct {
 	frequencySpanInput   *freqField
 	presets              []rfx.Preset
 	presetsLoaded        bool
-	maxPresets           int
 	presetList           *widget.List
 	presetClicks         []gesture.Click
 	lcdSwitch            *widget.Bool
 	lcdOn                bool // what the device last accepted
 	maxHoldSwitch        *widget.Bool
+	averageSwitch        *widget.Bool
 	heatMapSwitch        *widget.Bool
 	resetBtn             widget.Clickable
 	boardEnum            *widget.Enum // value is the selected Module's name
@@ -179,11 +186,13 @@ type UI struct {
 	addPresetBtn         widget.Clickable
 	bandSets             []*bandplan.BandSet
 	uiConfig             *UIConfig
+	serial               string        // empty if unknown
+	deviceConfig         *DeviceConfig // not saved while the serial number is unknown
 	saver                *configSaver
 	leftBg, leftFg       color.NRGBA
 }
 
-func NewUI(dev *rfx.Device, logger *slog.Logger) *UI {
+func NewUI(dev *rfx.Device, reconnect reconnectFunc, logger *slog.Logger) *UI {
 	theme := material.NewTheme()
 	theme.Palette = material.Palette{
 		Fg:         color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0xff},
@@ -192,31 +201,32 @@ func NewUI(dev *rfx.Device, logger *slog.Logger) *UI {
 		ContrastFg: color.NRGBA{R: 0xef, G: 0xef, B: 0xef, A: 0xff},
 	}
 
-	maxPresets := dev.Info().MaxPresets()
 	ui := &UI{
 		Theme:           theme,
 		Waterfall:       NewWaterfallWidget(256),
 		Spectrum:        NewSpectrumWidget(),
 		ChannelOverview: NewChannelOverviewWidget(),
 
-		dev:     dev,
-		logger:  logger,
-		updates: make(chan func(), 64),
-		cmds:    make(chan command, 8),
-		stop:    make(chan struct{}),
+		dev:       dev,
+		reconnect: reconnect,
+		logger:    logger,
+		updates:   make(chan func(), 64),
+		cmds:      make(chan command, 8),
+		stop:      make(chan struct{}),
 
-		maxPresets: maxPresets,
 		// The LCD state can't be read from the device; it starts on.
 		lcdSwitch:            &widget.Bool{Value: true},
 		lcdOn:                true,
 		maxHoldSwitch:        &widget.Bool{Value: true},
+		averageSwitch:        &widget.Bool{},
 		heatMapSwitch:        &widget.Bool{Value: true},
 		boardEnum:            &widget.Enum{},
-		presetEditor:         newPresetEditor(maxPresets),
+		presetEditor:         newPresetEditor(dev.Info().MaxPresets()),
 		centerFrequencyInput: newFreqField(),
 		frequencySpanInput:   newFreqField(),
 		presetList:           &widget.List{Axis: layout.Vertical},
 		uiConfig:             &UIConfig{},
+		deviceConfig:         &DeviceConfig{},
 		leftBg:               color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0xff},
 		leftFg:               color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff},
 	}
@@ -226,7 +236,7 @@ func NewUI(dev *rfx.Device, logger *slog.Logger) *UI {
 	if cfgDir, err := configDir(); err != nil {
 		ui.setStatus(fmt.Errorf("finding config directory: %w", err))
 	} else {
-		path := filepath.Join(cfgDir, "ui.json")
+		path := filepath.Join(cfgDir, "devices.json")
 		ui.saver = newConfigSaver(path, func(err error) {
 			ui.post(func() { ui.setStatus(err) })
 		})
@@ -274,10 +284,10 @@ func (ui *UI) setStatus(err error) {
 }
 
 // do queues a device command for the command worker so the UI never waits
-// on the device.
-func (ui *UI) do(name string, run func(ctx context.Context) error, done func(err error)) {
+// on the device. It runs on the device connected now.
+func (ui *UI) do(name string, run func(ctx context.Context, dev *rfx.Device) error, done func(err error)) {
 	select {
-	case ui.cmds <- command{name: name, run: run, done: done}:
+	case ui.cmds <- command{name: name, dev: ui.dev, run: run, done: done}:
 		ui.status, ui.statusErr = name+"...", false
 	default:
 		err := fmt.Errorf("%s: device busy, try again", name)
@@ -296,7 +306,7 @@ func (ui *UI) runCommands() {
 			return
 		case c := <-ui.cmds:
 			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-			err := c.run(ctx)
+			err := c.run(ctx, c.dev)
 			cancel()
 			ui.post(func() {
 				if err != nil {
@@ -312,16 +322,82 @@ func (ui *UI) runCommands() {
 	}
 }
 
-// receive forwards device messages to the UI goroutine.
-func (ui *UI) receive(sub *rfx.Subscription) {
-	for msg := range sub.C() {
-		ui.post(func() { ui.handleMessage(msg) })
+// receive forwards messages from dev to the UI goroutine, and reconnects when
+// the device is lost, until ctx is done.
+func (ui *UI) receive(ctx context.Context, dev *rfx.Device) {
+	for {
+		sub := dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig})
+		connected := dev
+		ui.post(func() { ui.setDevice(connected) })
+		for msg := range sub.C() {
+			ui.post(func() { ui.handleMessage(msg) })
+		}
+		<-dev.Done()
+		err := dev.Err()
+		ui.post(func() { ui.setLost("connection lost", err) })
+		next, err := ui.reconnect(ctx, func(err error) {
+			ui.post(func() { ui.setLost("disconnected", err) })
+		})
+		if err != nil {
+			return // the window was closed
+		}
+		dev = next
 	}
-	err := ui.dev.Err()
-	if err == nil {
-		err = errors.New("device closed")
+}
+
+func (ui *UI) setLost(what string, err error) {
+	ui.logger.Error(what, "error", err)
+	ui.lost = fmt.Sprintf("%s, reconnecting (%v)", what, err)
+}
+
+// setDevice starts using dev, which was just connected. After reconnecting it
+// may have been restarted or be another device.
+func (ui *UI) setDevice(dev *rfx.Device) {
+	ui.dev = dev
+	ui.lost = ""
+	ui.setConfig(dev.Config())
+	_, ui.sniffing = dev.Sniffer()
+	ui.presetEditor.MaxPresets = dev.Info().MaxPresets()
+	if !ui.lcdOn {
+		ui.setLCD(false)
 	}
-	ui.post(func() { ui.setStatus(fmt.Errorf("connection lost: %w", err)) })
+	var serial string
+	ui.do("read serial number", func(ctx context.Context, dev *rfx.Device) error {
+		var err error
+		serial, err = dev.SerialNumber(ctx)
+		return err
+	}, func(err error) {
+		if err == nil {
+			ui.setSerial(rfx.FormatSerialNumber(serial))
+			return
+		}
+		select {
+		case <-dev.Done(): // asked again once reconnected
+		default:
+			ui.setSerial("")
+		}
+	})
+	ui.refreshPresets(nil)
+}
+
+// setSerial switches to the settings of the device with the given serial
+// number. It is empty if the device didn't report one.
+func (ui *UI) setSerial(serial string) {
+	if serial == ui.serial {
+		return
+	}
+	if ui.serial != "" {
+		// The editor and list show another device's presets.
+		ui.presetEditor.Active = false
+		ui.presets, ui.presetClicks = nil, nil
+	}
+	ui.serial = serial
+	ui.deviceConfig = &DeviceConfig{}
+	if serial != "" {
+		ui.deviceConfig = ui.uiConfig.Device(serial)
+	}
+	ui.presetsLoaded = false
+	ui.setOverlay("")
 }
 
 func (ui *UI) handleMessage(msg rfx.Message) {
@@ -349,9 +425,10 @@ func (ui *UI) setConfig(cfg rfx.SweepConfig) {
 	ui.frequencySpanInput.show(cfg.Span())
 }
 
-// saveUIConfig queues the UI config to be written.
+// saveUIConfig queues the UI config to be written. Settings of a device
+// without a known serial number aren't saved.
 func (ui *UI) saveUIConfig() {
-	if ui.saver == nil {
+	if ui.saver == nil || ui.serial == "" {
 		return
 	}
 	if err := ui.saver.Save(ui.uiConfig); err != nil {
@@ -382,9 +459,9 @@ func parseMHz(s string) (rfx.Frequency, error) {
 // after they have been shown.
 func (ui *UI) refreshPresets(done func()) {
 	var presets []rfx.Preset
-	ui.do("read presets", func(ctx context.Context) error {
+	ui.do("read presets", func(ctx context.Context, dev *rfx.Device) error {
 		var err error
-		presets, err = ui.dev.Presets(ctx)
+		presets, err = dev.Presets(ctx)
 		return err
 	}, func(err error) {
 		if err != nil {
@@ -412,14 +489,14 @@ func (ui *UI) setPresets(presets []rfx.Preset) {
 	if !ui.presetsLoaded {
 		ui.presetsLoaded = true
 		if p, ok := matchPreset(used, ui.config); ok {
-			ui.setOverlay(ui.uiConfig.BandSetFor(p.Index))
+			ui.setOverlay(ui.deviceConfig.BandSetFor(p.Index))
 		}
 	}
 }
 
 func (ui *UI) setSweep(start, stop rfx.Frequency) {
 	req := rfx.SweepRequest{Start: start, Stop: stop, AmpTop: ui.config.AmpTop, AmpBottom: ui.config.AmpBottom}
-	ui.do("set frequency range", func(ctx context.Context) error {
+	ui.do("set frequency range", func(ctx context.Context, dev *rfx.Device) error {
 		_, err := ui.dev.SetSweep(ctx, req)
 		return err
 	}, nil)
@@ -428,7 +505,7 @@ func (ui *UI) setSweep(start, stop rfx.Frequency) {
 // setLCD turns the device's LCD on or off. If that fails, the switch goes back
 // to what the device last accepted, unless it was changed again since.
 func (ui *UI) setLCD(on bool) {
-	ui.do("set LCD", func(ctx context.Context) error { return ui.dev.SetLCD(ctx, on) }, func(err error) {
+	ui.do("set LCD", func(ctx context.Context, dev *rfx.Device) error { return dev.SetLCD(ctx, on) }, func(err error) {
 		if err == nil {
 			ui.lcdOn = on
 		} else if ui.lcdSwitch.Value == on {
@@ -443,14 +520,10 @@ func (ui *UI) Run(ctx context.Context, w *app.Window) error {
 	ui.window = w
 	defer close(ui.stop)
 
-	sub := ui.dev.Subscribe(rfx.SubscribeOptions{Kinds: rfx.KindSweep | rfx.KindConfig | rfx.KindSnifferConfig})
-	defer sub.Close()
-	go ui.receive(sub)
+	recvCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go ui.receive(recvCtx, ui.dev)
 	go ui.runCommands()
-
-	ui.setConfig(ui.dev.Config())
-	_, ui.sniffing = ui.dev.Sniffer()
-	ui.refreshPresets(nil)
 
 	var ops op.Ops
 	var shown bool
@@ -509,7 +582,7 @@ func (ui *UI) handleEditor() bool {
 		pe.PendingApply = false
 		p := pe.Preset()
 		bandSetName, isNew := pe.SelectedBandSetName(), pe.IsNew
-		ui.do("apply preset", func(ctx context.Context) error {
+		ui.do("apply preset", func(ctx context.Context, dev *rfx.Device) error {
 			_, err := ui.dev.ApplyPreset(ctx, p)
 			return err
 		}, func(err error) {
@@ -518,7 +591,7 @@ func (ui *UI) handleEditor() bool {
 			}
 			ui.setOverlay(bandSetName)
 			if !isNew {
-				ui.uiConfig.SetBandSetFor(p.Index, bandSetName)
+				ui.deviceConfig.SetBandSetFor(p.Index, bandSetName)
 				ui.saveUIConfig()
 			}
 		})
@@ -527,13 +600,13 @@ func (ui *UI) handleEditor() bool {
 		pe.PendingSave = false
 		p := pe.Preset()
 		bandSetName := pe.SelectedBandSetName()
-		ui.do("save preset", func(ctx context.Context) error {
-			return ui.dev.WritePreset(ctx, p)
+		ui.do("save preset", func(ctx context.Context, dev *rfx.Device) error {
+			return dev.WritePreset(ctx, p)
 		}, func(err error) {
 			if err != nil {
 				return
 			}
-			ui.uiConfig.SetBandSetFor(p.Index, bandSetName)
+			ui.deviceConfig.SetBandSetFor(p.Index, bandSetName)
 			ui.saveUIConfig()
 			ui.setOverlay(bandSetName)
 			ui.refreshPresets(func() { pe.CloseIf(opened) })
@@ -542,13 +615,13 @@ func (ui *UI) handleEditor() bool {
 	if pe.PendingDelete {
 		pe.PendingDelete = false
 		index := pe.Index
-		ui.do("delete preset", func(ctx context.Context) error {
-			return ui.dev.DeletePreset(ctx, index)
+		ui.do("delete preset", func(ctx context.Context, dev *rfx.Device) error {
+			return dev.DeletePreset(ctx, index)
 		}, func(err error) {
 			if err != nil {
 				return
 			}
-			ui.uiConfig.SetBandSetFor(index, "")
+			ui.deviceConfig.SetBandSetFor(index, "")
 			ui.saveUIConfig()
 			ui.refreshPresets(func() { pe.CloseIf(opened) })
 		})
@@ -599,6 +672,9 @@ func (ui *UI) handleControls(gtx layout.Context) {
 	if ui.maxHoldSwitch.Update(gtx) {
 		ui.Spectrum.SetMaxHold(ui.maxHoldSwitch.Value)
 	}
+	if ui.averageSwitch.Update(gtx) {
+		ui.Spectrum.SetAveraging(ui.averageSwitch.Value)
+	}
 	if ui.heatMapSwitch.Update(gtx) {
 		ui.Spectrum.SetHeatMap(ui.heatMapSwitch.Value)
 	}
@@ -614,7 +690,7 @@ func (ui *UI) handleControls(gtx layout.Context) {
 		if ui.boardEnum.Value == rfx.ModuleExpansion.String() {
 			module = rfx.ModuleExpansion
 		}
-		ui.do("switch board", func(ctx context.Context) error {
+		ui.do("switch board", func(ctx context.Context, dev *rfx.Device) error {
 			_, err := ui.dev.SelectModule(ctx, module)
 			return err
 		}, func(err error) {
@@ -631,7 +707,7 @@ func (ui *UI) handleControls(gtx layout.Context) {
 			}
 			if e.Kind == gesture.KindClick {
 				p := &ui.presets[i]
-				ui.presetEditor.OpenPreset(p, ui.uiConfig.BandSetFor(p.Index))
+				ui.presetEditor.OpenPreset(p, ui.deviceConfig.BandSetFor(p.Index))
 			}
 		}
 	}
@@ -728,6 +804,8 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 		layout.Rigid(switchRow(ui.maxHoldSwitch, "Max Hold")),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(switchRow(ui.averageSwitch, fmt.Sprintf("Average %d Sweeps", trace.DefaultAverageSweeps))),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 		layout.Rigid(switchRow(ui.heatMapSwitch, "Heat Map")),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 		layout.Rigid(material.Button(th, &ui.resetBtn, "Reset Traces").Layout),
@@ -751,11 +829,15 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, l.Layout)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			if ui.status == "" {
+			status, isErr := ui.status, ui.statusErr
+			if ui.lost != "" {
+				status, isErr = ui.lost, true
+			}
+			if status == "" {
 				return layout.Dimensions{}
 			}
-			l := material.Caption(th, ui.status)
-			if ui.statusErr {
+			l := material.Caption(th, status)
+			if isErr {
 				l.Color = errorColor
 			}
 			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, l.Layout)
@@ -764,7 +846,7 @@ func (ui *UI) layoutSidebar(gtx layout.Context, th *material.Theme) layout.Dimen
 }
 
 func (ui *UI) layoutPresetList(gtx layout.Context, th *material.Theme) layout.Dimensions {
-	next := firstUnusedPresetIndex(ui.presets, ui.maxPresets)
+	next := firstUnusedPresetIndex(ui.presets, ui.presetEditor.MaxPresets)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(material.Body2(th, "Presets").Layout),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),

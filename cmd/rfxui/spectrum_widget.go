@@ -63,6 +63,8 @@ type SpectrumWidget struct {
 	sweep          rfx.Sweep
 	maxHold        trace.MaxHold
 	maxHoldEnabled bool
+	average        *trace.Average // updated while averaging
+	averaging      bool
 	heatMapEnabled bool
 	heatMap        []float32 // how often each level was seen, weighted by age
 	heatMapWeight  float32   // weight of the next sweep
@@ -78,6 +80,7 @@ func NewSpectrumWidget() *SpectrumWidget {
 		min:            -120,
 		max:            0,
 		maxHoldEnabled: true,
+		average:        trace.NewAverage(trace.DefaultAverageSweeps),
 		heatMapEnabled: true,
 		hoverX:         -1,
 		heatMapWeight:  1,
@@ -86,9 +89,10 @@ func NewSpectrumWidget() *SpectrumWidget {
 	return sw
 }
 
-// Reset restarts the max hold and the heat map.
+// Reset restarts the max hold, the average and the heat map.
 func (sw *SpectrumWidget) Reset() {
 	sw.maxHold.Reset()
+	sw.average.Reset()
 	sw.resetHeatMap()
 }
 
@@ -101,6 +105,21 @@ func (sw *SpectrumWidget) resetHeatMap() {
 // SetMaxHold shows or hides the max hold trace.
 func (sw *SpectrumWidget) SetMaxHold(enabled bool) {
 	sw.maxHoldEnabled = enabled
+}
+
+// SetAveraging switches between showing the latest sweep and the average of
+// the sweeps from now on.
+func (sw *SpectrumWidget) SetAveraging(enabled bool) {
+	sw.averaging = enabled
+	sw.average.Reset()
+}
+
+// level returns the sweep to show: the latest or the average.
+func (sw *SpectrumWidget) level() rfx.Sweep {
+	if sw.averaging && sw.average.Count() > 0 {
+		return sw.average.Trace()
+	}
+	return sw.sweep
 }
 
 // SetHeatMap shows or hides the heat map. Sweeps are counted either way.
@@ -132,6 +151,9 @@ func (sw *SpectrumWidget) Update(s *rfx.Sweep) {
 	sw.sweep.Time, sw.sweep.Start, sw.sweep.Step = s.Time, s.Start, s.Step
 	sw.sweep.Samples = append(sw.sweep.Samples[:0], s.Samples...)
 	sw.maxHold.Add(s)
+	if sw.averaging {
+		sw.average.Add(s)
+	}
 	if sw.max == sw.min {
 		return
 	}
@@ -371,10 +393,11 @@ func (sw *SpectrumWidget) Layout(gtx layout.Context, th *material.Theme) layout.
 	if sw.maxHoldEnabled {
 		strokeTrace(maxTrace.Samples, 2, color.NRGBA{R: 0xa0, G: 0, B: 0, A: 0xff})
 	}
-	strokeTrace(sw.sweep.Samples, 4, color.NRGBA{R: 0x80, G: 0x80, B: 0xff, A: 0xff})
+	level := sw.level()
+	strokeTrace(level.Samples, 4, color.NRGBA{R: 0x80, G: 0x80, B: 0xff, A: 0xff})
 
 	// Peak marker at the highest level shown.
-	peakTrace := &sw.sweep
+	peakTrace := &level
 	if sw.maxHoldEnabled && len(maxTrace.Samples) > 0 {
 		peakTrace = &maxTrace
 	}
@@ -391,7 +414,7 @@ func (sw *SpectrumWidget) Layout(gtx layout.Context, th *material.Theme) layout.
 		if w > 1 {
 			hoverIdx = min(max(sw.hoverX*(n-1)/(w-1), 0), n-1)
 		}
-		hoverVal := sw.sweep.Samples[hoverIdx]
+		hoverVal := level.Samples[hoverIdx]
 		hoverPixX := sampleX(hoverIdx, n, w)
 		hoverPixY := levelY(float64(hoverVal), sw.min, sw.max, h)
 		label := fmt.Sprintf("%.3f MHz\n%.1f dBm", sw.sweep.FrequencyAt(hoverIdx).MHz(), hoverVal)

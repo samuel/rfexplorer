@@ -42,6 +42,10 @@ working on the frontends without hardware. A replayed device doesn't answer
 commands. A recording that couldn't be written completely, for example
 because the disk is full, is reported on exit.
 
+The terminal, desktop and browser displays reconnect on their own when the
+device is unplugged and plugged in again, and a recording continues in the
+same file. If the LCD was off or the screen mirrored, that is set again.
+
 Neither tool changes the device's settings on startup. `rfxui` can do so on
 request: `-maxhold` switches the calculator to max hold and
 `-module main|expansion` selects a board.
@@ -53,20 +57,23 @@ with its limits, and `rfxui` offers a choice of board.
 
 In the terminal display, `w` shows WiFi 2.4 GHz channel power, `v` names the
 5.8 GHz FPV channels at the peak, `m`/`r` switch between max hold and
-realtime, `h`/`c` hold and continue, `l` toggles the LCD, `s` mirrors the
-device screen, and `q` or Esc quits. Quitting turns the LCD back on and the
-screen mirroring off if they were changed.
+realtime, `a` averages the last 16 sweeps, `h`/`c` hold and continue, `l`
+toggles the LCD, `s` mirrors the device screen, and `q` or Esc quits. Quitting
+turns the LCD back on and the screen mirroring off if they were changed.
 
 In `rfxui`, Esc closes the preset editor, or the window when the editor is
 not open. Device errors are shown at the bottom of the sidebar. The max hold
-trace and the heat map can be hidden, and "Reset Traces" restarts both. The
-heat map gives recent sweeps more weight.
+trace and the heat map can be hidden, and "Reset Traces" restarts them. The
+heat map gives recent sweeps more weight. "Average 16 Sweeps" shows the mean
+power of the latest sweeps instead of the last one. The channel overlay chosen
+for a preset is saved by the device's serial number in
+`<user config dir>/rfexplorer/devices.json`.
 
 `serve` listens on `localhost:8080` by default (`-addr` changes it). The page
-shows the spectrum, max hold and waterfall, and can change the frequency
-range and calculator mode and apply presets, so only listen on other
-addresses on a trusted network. On a loopback address it only answers
-requests for `localhost` or a loopback IP. It exits when the device is lost.
+shows the spectrum (optionally averaged), max hold and waterfall, and can
+change the frequency range and calculator mode and apply presets, so only
+listen on other addresses on a trusted network. On a loopback address it only
+answers requests for `localhost` or a loopback IP.
 
 `presets` numbers slots from 1 as the device does. Exported JSON uses the
 library's `rfx.Preset` form, where `index` is the slot minus 1:

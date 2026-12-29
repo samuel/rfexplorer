@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -252,4 +253,72 @@ func TestApplyPresetAndCalculatorUpdates(t *testing.T) {
 	wait(conns[1], func(m map[string]any) bool {
 		return m["type"] == "config" && m["start"] == float64(27e6) && m["calculator"] == "MaxHold"
 	})
+}
+
+func TestSetDevice(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	open := func() (*rfx.Device, *rfxtest.Device) {
+		port := rfxtest.NewDevice(handler)
+		dev, err := rfx.New(ctx, port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = dev.Close() }) //nolint:errcheck // test cleanup
+		return dev, port
+	}
+	dev, port := open()
+	s := New(dev, nil)
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	// first connects and returns the first message, or the close error.
+	first := func() (*websocket.Conn, error) {
+		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.CloseNow() }) //nolint:errcheck // test cleanup
+		var m map[string]any
+		return conn, wsjson.Read(ctx, conn, &m)
+	}
+	state := func() int {
+		res, err := http.Get(srv.URL + "/api/state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close() // only the status matters
+		return res.StatusCode
+	}
+
+	conn, err := first()
+	if err != nil {
+		t.Fatal(err)
+	}
+	port.Fail(errors.New("unplugged " + strings.Repeat("é", 100)))
+	for err == nil {
+		var m map[string]any
+		err = wsjson.Read(ctx, conn, &m)
+	}
+	check := func(err error) {
+		t.Helper()
+		var closed websocket.CloseError
+		if !errors.As(err, &closed) || closed.Code != websocket.StatusGoingAway || !strings.Contains(closed.Reason, "unplugged") {
+			t.Errorf("closed with %v, want the device's error", err)
+		}
+	}
+	check(err)
+	_, err = first()
+	check(err)
+	if got := state(); got != http.StatusServiceUnavailable {
+		t.Errorf("state of a lost device: %d", got)
+	}
+
+	dev, _ = open()
+	s.SetDevice(dev)
+	if _, err := first(); err != nil {
+		t.Errorf("after SetDevice: %v", err)
+	}
+	if got := state(); got != http.StatusOK {
+		t.Errorf("state after SetDevice: %d", got)
+	}
 }

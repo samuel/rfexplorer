@@ -39,16 +39,16 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-// recordSession connects to a fake device through a Recorder and receives
+// recordSession connects to a fake device through a Recording and receives
 // three sweeps.
 func recordSession(t *testing.T, path string) {
 	t.Helper()
 	port := rfxtest.NewDevice(handler)
-	rec, err := Create(path, port)
+	rec, err := Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, err := rfx.New(testContext(t), rec)
+	dev, err := rfx.New(testContext(t), rec.Wrap(port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func recordSession(t *testing.T, path string) {
 	if err := dev.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.Err(); err != nil {
+	if err := rec.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -224,4 +224,36 @@ func readFile(path string) ([]Record, error) {
 		return nil, err
 	}
 	return ReadAll(bytes.NewReader(data))
+}
+
+func TestRecordSeveralPorts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.rfxrec")
+	rec, err := Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last io.ReadWriteCloser
+	for _, cmd := range []string{"one", "two"} {
+		last = rec.Wrap(rfxtest.NewDevice(nil))
+		if _, err := last.Write([]byte(cmd)); err != nil {
+			t.Fatal(err)
+		}
+		if err := last.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = last.Write([]byte("late")) // fails, and must not be recorded
+	if err := rec.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+	recs, err := readFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 || string(recs[0].Data) != "one" || string(recs[1].Data) != "two" || recs[1].At < recs[0].At {
+		t.Errorf("recorded %v", recs)
+	}
 }

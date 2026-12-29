@@ -24,6 +24,10 @@ const sctx = spectrum.getContext("2d"), wctx = waterfall.getContext("2d");
 let config = null;
 let sweep = null;
 let maxHold = null;
+// Same as trace.DefaultAverageSweeps.
+const averageSweeps = 16;
+let powers = []; // linear power of the latest sweeps while averaging
+let average = null;
 let socket = null;
 
 const mhz = (hz) => (hz / 1e6).toFixed(3);
@@ -81,10 +85,11 @@ function draw() {
   }
   if (!sweep) return;
   if (maxHold) stroke(maxHold, "#d03030", 1.5 * devicePixelRatio);
-  stroke(sweep.samples, "#8080ff", 2 * devicePixelRatio);
+  const shown = average || sweep.samples;
+  stroke(shown, "#8080ff", 2 * devicePixelRatio);
 
   // Peak marker on the max hold trace.
-  const trace = maxHold || sweep.samples;
+  const trace = maxHold || shown;
   let peak = 0;
   for (let i = 1; i < trace.length; i++) if (trace[i] > trace[peak]) peak = i;
   const n = trace.length;
@@ -116,8 +121,21 @@ function addWaterfallRow(samples) {
   wctx.putImageData(row, 0, 0);
 }
 
+// addAverage averages the latest sweeps by power.
+function addAverage(samples) {
+  powers.push(Float64Array.from(samples, (v) => 10 ** (v / 10)));
+  if (powers.length > averageSweeps) powers.shift();
+  average = samples.map((_, i) => 10 * Math.log10(powers.reduce((sum, p) => sum + p[i], 0) / powers.length));
+}
+
+function resetAverage() {
+  powers = [];
+  average = null;
+}
+
 function clearTraces() {
   maxHold = null;
+  resetAverage();
   wctx.clearRect(0, 0, waterfall.width, waterfall.height);
 }
 
@@ -155,6 +173,8 @@ function handle(msg) {
     case "info":
       $("device").textContent = `${msg.main}` + (msg.expansion !== "None" ? ` + ${msg.expansion}` : "") +
         ` · firmware ${msg.firmware}`;
+      setStatus("");
+      loadPresets();
       break;
     case "config":
       showConfig(msg);
@@ -166,6 +186,7 @@ function handle(msg) {
       sweep = msg;
       if (!maxHold || maxHold.length !== msg.samples.length) maxHold = msg.samples.slice();
       else for (let i = 0; i < maxHold.length; i++) maxHold[i] = Math.max(maxHold[i], msg.samples[i]);
+      if ($("average").checked) addAverage(msg.samples);
       addWaterfallRow(msg.samples);
       draw();
       break;
@@ -189,7 +210,6 @@ function send(cmd) {
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   socket = new WebSocket(`${proto}//${location.host}/ws`);
-  socket.onopen = () => setStatus("");
   socket.onmessage = (e) => handle(JSON.parse(e.data));
   socket.onclose = (e) => {
     setStatus(`Disconnected${e.reason ? ": " + e.reason : ""}; retrying…`, true);
@@ -228,9 +248,9 @@ $("range").onsubmit = (e) => {
 $("calculator").onchange = (e) => send({ cmd: "calculator", mode: e.target.value });
 $("hold").onclick = () => send({ cmd: "hold" });
 $("resume").onclick = () => send({ cmd: "resume" });
+$("average").onchange = () => { resetAverage(); draw(); };
 $("reset").onclick = () => { maxHold = null; draw(); };
 window.addEventListener("resize", resize);
 
 resize();
 connect();
-loadPresets();

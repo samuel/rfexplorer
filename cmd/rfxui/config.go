@@ -15,12 +15,32 @@ type PresetOverlay struct {
 
 // UIConfig holds local UI state that is not stored on the RF Explorer device.
 type UIConfig struct {
+	// Devices holds the settings of each device by its serial number.
+	Devices map[string]*DeviceConfig `json:"devices"`
+}
+
+// DeviceConfig holds the local settings for one device.
+type DeviceConfig struct {
 	PresetOverlays []PresetOverlay `json:"preset_overlays"`
+}
+
+// Device returns the settings for the device with the given serial number,
+// adding them if needed.
+func (c *UIConfig) Device(serial string) *DeviceConfig {
+	d := c.Devices[serial]
+	if d == nil {
+		d = &DeviceConfig{}
+		if c.Devices == nil {
+			c.Devices = make(map[string]*DeviceConfig)
+		}
+		c.Devices[serial] = d
+	}
+	return d
 }
 
 // BandSetFor returns the BandSet name associated with the given preset index,
 // or "" if none is set.
-func (c *UIConfig) BandSetFor(presetIndex int) string {
+func (c *DeviceConfig) BandSetFor(presetIndex int) string {
 	for _, o := range c.PresetOverlays {
 		if o.PresetIndex == presetIndex {
 			return o.BandSetName
@@ -31,7 +51,7 @@ func (c *UIConfig) BandSetFor(presetIndex int) string {
 
 // SetBandSetFor sets or clears the BandSet association for a preset index.
 // Passing name="" removes the association.
-func (c *UIConfig) SetBandSetFor(presetIndex int, name string) {
+func (c *DeviceConfig) SetBandSetFor(presetIndex int, name string) {
 	for i, o := range c.PresetOverlays {
 		if o.PresetIndex == presetIndex {
 			if name == "" {

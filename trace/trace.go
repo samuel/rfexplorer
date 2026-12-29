@@ -56,6 +56,9 @@ func (m *MaxHold) Trace() rfx.Sweep {
 	return rfx.Sweep{Time: m.time, Start: m.axis.start, Step: m.axis.step, Samples: m.values}
 }
 
+// DefaultAverageSweeps is the number of sweeps the displays average over.
+const DefaultAverageSweeps = 16
+
 // Average is the mean power of the last N sweeps at each point.
 type Average struct {
 	n     int
